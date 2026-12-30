@@ -27,7 +27,10 @@ use actix_web::{
     App as ActixApp, HttpServer,
     body::MessageBody,
     dev::{ServiceRequest, ServiceResponse},
-    http::header::{self, HeaderMap, HeaderValue},
+    http::{
+        StatusCode,
+        header::{self, HeaderMap, HeaderValue},
+    },
     middleware::{self, Next},
     web::{Data, scope},
 };
@@ -278,17 +281,19 @@ async fn start(config: Config) -> Result<(), anyhow::Error> {
 
         move || {
             ActixApp::new()
+                .wrap(middleware::Compress::default())
                 .wrap(TracingLogger::<ActixDebugSpan>::new())
                 .service(
                     scope(&url_path_prefix)
                         .app_data(app.clone())
-                        .wrap(middleware::from_fn(no_cache_middleware))
+                        .wrap(middleware::from_fn(cache_control_middleware))
                         .service(api_service())
                         .service(web_config_js_service())
                         .service(web_service()),
                 )
         }
-    });
+    })
+    .tcp_nodelay(true);
 
     if let Some(certificate) = app.config().web_server.certificate.as_ref() {
         info!("[Server]: Running Https Server with ssl tls");
@@ -323,30 +328,126 @@ async fn start(config: Config) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// Disable caching for everything except the image endpoint
-async fn no_cache_middleware(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachePolicy {
+    Skip,
+    NoStore,
+    Revalidate,
+    Immutable,
+}
+
+fn strip_path_prefix<'a>(path: &'a str, prefix: &str) -> &'a str {
+    let normalized = prefix.trim_end_matches('/');
+    if normalized.is_empty() {
+        return path;
+    }
+    match path.strip_prefix(normalized) {
+        Some("") => "/",
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => path,
+    }
+}
+
+fn is_content_hashed_asset(rel_path: &str) -> bool {
+    let Some(file_name) = rel_path.rsplit('/').next() else {
+        return false;
+    };
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    let is_cacheable_ext = matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "js" | "mjs"
+            | "wasm"
+            | "css"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "woff2"
+    );
+    if !is_cacheable_ext {
+        return false;
+    }
+
+    let has_dot_hash = stem
+        .rsplit_once('.')
+        .is_some_and(|(_, hash)| hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    let is_full_hash = stem.len() >= 16 && stem.bytes().all(|b| b.is_ascii_hexdigit());
+
+    has_dot_hash || is_full_hash
+}
+
+fn cache_policy_for_path(rel_path: &str) -> CachePolicy {
+    if rel_path == "/api/app/image" {
+        CachePolicy::Skip
+    } else if rel_path == "/api" || rel_path.starts_with("/api/") || rel_path == "/config.js" {
+        CachePolicy::NoStore
+    } else if is_content_hashed_asset(rel_path) {
+        CachePolicy::Immutable
+    } else {
+        CachePolicy::Revalidate
+    }
+}
+
+/// Apply tiered caching headers:
+/// - 101 WebSocket upgrades and `/api/app/image` (ETag managed by handler) are untouched.
+/// - `/api/*` and `/config.js` are never cached (`no-store`).
+/// - Successful content-hashed static bundles are cached immutably for 1 year.
+/// - Other static files (HTML, manifest, unhashed assets) use `no-cache` for 304 revalidation.
+async fn cache_control_middleware(
     req: ServiceRequest,
     next: Next<impl MessageBody>,
 ) -> Result<ServiceResponse<impl MessageBody>, actix_web::Error> {
-    let is_image_endpoint = req.path().ends_with("/api/app/image");
+    let prefix = req
+        .app_data::<Data<App>>()
+        .map(|app| app.config().web_server.url_path_prefix.clone())
+        .unwrap_or_default();
+    let rel_path = strip_path_prefix(req.path(), &prefix).to_owned();
 
-    let fut = next.call(req);
-    let mut res = fut.await?;
+    let mut res = next.call(req).await?;
+    apply_cache_control(&mut res, &rel_path);
+    Ok(res)
+}
 
-    if is_image_endpoint {
-        return Ok(res);
+fn apply_cache_control<B>(res: &mut ServiceResponse<B>, rel_path: &str) {
+    if res.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return;
     }
 
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store, no-cache, must-revalidate, private"),
-    );
-    res.headers_mut()
-        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    res.headers_mut()
-        .insert(header::EXPIRES, HeaderValue::from_static("0"));
+    let policy = match cache_policy_for_path(rel_path) {
+        CachePolicy::Skip => return,
+        CachePolicy::NoStore => CachePolicy::NoStore,
+        other if res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED => other,
+        _ => CachePolicy::NoStore,
+    };
 
-    Ok(res)
+    match policy {
+        CachePolicy::Skip => {}
+        CachePolicy::NoStore => {
+            res.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, no-cache, must-revalidate, private"),
+            );
+            res.headers_mut()
+                .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+            res.headers_mut()
+                .insert(header::EXPIRES, HeaderValue::from_static("0"));
+        }
+        CachePolicy::Revalidate => {
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        }
+        CachePolicy::Immutable => {
+            res.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        }
+    }
 }
 
 fn random_bytes(bytes: &mut [u8]) -> Result<(), AppError> {
@@ -355,4 +456,170 @@ fn random_bytes(bytes: &mut [u8]) -> Result<(), AppError> {
         .random_bytes(bytes)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_files::Files;
+    use actix_web::{HttpResponse, test as actix_test, web};
+
+    #[test]
+    fn cache_policy_classifies_paths_with_and_without_prefix() {
+        assert_eq!(cache_policy_for_path("/api/user"), CachePolicy::NoStore);
+        assert_eq!(cache_policy_for_path("/api/app/image"), CachePolicy::Skip);
+        assert_eq!(cache_policy_for_path("/config.js"), CachePolicy::NoStore);
+        assert_eq!(
+            cache_policy_for_path("/stream.a1b2c3d4e5f6.js"),
+            CachePolicy::Immutable
+        );
+        assert_eq!(
+            cache_policy_for_path("/0123456789abcdef0123.wasm"),
+            CachePolicy::Immutable
+        );
+        assert_eq!(
+            cache_policy_for_path("/stream.html"),
+            CachePolicy::Revalidate
+        );
+        assert_eq!(cache_policy_for_path("/"), CachePolicy::Revalidate);
+        assert_eq!(
+            cache_policy_for_path("/manifest.json"),
+            CachePolicy::Revalidate
+        );
+
+        assert_eq!(
+            strip_path_prefix("/moonlight/stream.a1b2c3d4e5f6.js", "/moonlight"),
+            "/stream.a1b2c3d4e5f6.js"
+        );
+        assert_eq!(
+            strip_path_prefix("/moonlight/api/user", "/moonlight/"),
+            "/api/user"
+        );
+        assert_eq!(strip_path_prefix("/moonlight", "/moonlight"), "/");
+        assert_eq!(strip_path_prefix("/stream.html", ""), "/stream.html");
+    }
+
+    #[actix_web::test]
+    async fn compression_and_tiered_cache_headers_work_for_static_and_api() {
+        let dir =
+            std::env::temp_dir().join(format!("moonlight-web-cache-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let wasm_payload = vec![0x61u8; 64 * 1024];
+        std::fs::write(dir.join("0123456789abcdef0123.wasm"), &wasm_payload)
+            .expect("write wasm fixture");
+        std::fs::write(
+            dir.join("stream.a1b2c3d4e5f6.js"),
+            "console.log('stream');".repeat(200),
+        )
+        .expect("write js fixture");
+        std::fs::write(
+            dir.join("stream.html"),
+            "<!doctype html><html><body>stream</body></html>",
+        )
+        .expect("write html fixture");
+
+        let app = actix_test::init_service(
+            ActixApp::new()
+                .wrap(middleware::Compress::default())
+                .wrap(middleware::from_fn(cache_control_middleware))
+                .route(
+                    "/api/user",
+                    web::get().to(|| async { HttpResponse::Ok().body("{}") }),
+                )
+                .route(
+                    "/config.js",
+                    web::get().to(|| async { HttpResponse::Ok().body("window.__CONFIG_JS__={}") }),
+                )
+                .service(
+                    Files::new("/", dir.clone())
+                        .index_file("index.html")
+                        .try_compressed(),
+                ),
+        )
+        .await;
+
+        // Hashed wasm: gzip compressed and immutable cache header.
+        let req = actix_test::TestRequest::get()
+            .uri("/0123456789abcdef0123.wasm")
+            .insert_header((header::ACCEPT_ENCODING, "gzip"))
+            .to_request();
+        let res = actix_test::call_service(&app, req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .expect("cache-control header for wasm"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            res.headers()
+                .get(header::CONTENT_ENCODING)
+                .expect("content-encoding header for wasm"),
+            "gzip"
+        );
+        let body = actix_test::read_body(res).await;
+        assert!(body.len() < wasm_payload.len() / 10);
+        assert_eq!(&body[..2], &[0x1f, 0x8b]);
+
+        // Uncompressed request returns exact bytes.
+        let req = actix_test::TestRequest::get()
+            .uri("/0123456789abcdef0123.wasm")
+            .to_request();
+        let res = actix_test::call_service(&app, req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(actix_test::read_body(res).await.as_ref(), &wasm_payload[..]);
+
+        // Hashed js: immutable.
+        let req = actix_test::TestRequest::get()
+            .uri("/stream.a1b2c3d4e5f6.js")
+            .to_request();
+        let res = actix_test::call_service(&app, req).await;
+        assert_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .expect("cache-control header for hashed js"),
+            "public, max-age=31536000, immutable"
+        );
+
+        // HTML: no-cache (revalidatable).
+        let req = actix_test::TestRequest::get()
+            .uri("/stream.html")
+            .to_request();
+        let res = actix_test::call_service(&app, req).await;
+        assert_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .expect("cache-control header for html"),
+            "no-cache"
+        );
+
+        // config.js & /api/user: no-store.
+        for path in ["/config.js", "/api/user"] {
+            let req = actix_test::TestRequest::get().uri(path).to_request();
+            let res = actix_test::call_service(&app, req).await;
+            assert_eq!(
+                res.headers()
+                    .get(header::CACHE_CONTROL)
+                    .expect("cache-control header for no-store path"),
+                "no-store, no-cache, must-revalidate, private"
+            );
+        }
+
+        // 404 for hashed path must not be cached immutably.
+        let req = actix_test::TestRequest::get()
+            .uri("/deadbeefdeadbeef.js")
+            .to_request();
+        let res = actix_test::call_service(&app, req).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .expect("cache-control header for 404"),
+            "no-store, no-cache, must-revalidate, private"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

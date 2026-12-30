@@ -7,10 +7,14 @@ use crate::app::App;
 
 pub fn web_service() -> impl HttpServiceFactory {
     #[cfg(debug_assertions)]
-    let files = Files::new("/", "dist").index_file("index.html");
+    let files = Files::new("/", "dist")
+        .index_file("index.html")
+        .try_compressed();
 
     #[cfg(not(debug_assertions))]
-    let files = Files::new("/", "static").index_file("index.html");
+    let files = Files::new("/", "static")
+        .index_file("index.html")
+        .try_compressed();
 
     files
 }

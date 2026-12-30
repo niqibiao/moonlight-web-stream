@@ -18,6 +18,7 @@ use actix_web::{
     post,
 };
 use async_trait::async_trait;
+use moonlight_common::tokio::MoonlightClient;
 use moonlight_common::types::app::AppId;
 use moonlight_common::types::audio::AudioConfig;
 use moonlight_common::types::connection::{
@@ -237,6 +238,70 @@ struct WebRtcHandler {
 }
 
 #[async_trait]
+trait ClosablePeer: Send + Sync {
+    async fn close_peer(&self) -> Result<(), webrtc::error::Error>;
+    fn mark_closed(&self);
+}
+
+struct LivePeer {
+    peer: Arc<dyn PeerConnection>,
+    handler: Arc<WebRtcHandler>,
+}
+
+#[async_trait]
+impl ClosablePeer for LivePeer {
+    async fn close_peer(&self) -> Result<(), webrtc::error::Error> {
+        self.peer.close().await
+    }
+
+    fn mark_closed(&self) {
+        *self.handler.peer_state.lock().expect("lock peer state") = RTCPeerConnectionState::Closed;
+    }
+}
+
+/// Ensures a created WebRTC peer (and its bound UDP port) is closed on any early error
+/// return or dropped request future before ownership transfers to the background tasks.
+struct PeerCloseGuard {
+    peer: Option<Arc<dyn ClosablePeer>>,
+}
+
+impl PeerCloseGuard {
+    fn new(peer: Arc<dyn ClosablePeer>) -> Self {
+        Self { peer: Some(peer) }
+    }
+
+    fn disarm(&mut self) {
+        self.peer = None;
+    }
+
+    async fn close_now(&mut self) {
+        if let Some(peer) = self.peer.take() {
+            peer.mark_closed();
+            if let Err(err) = peer.close_peer().await {
+                warn!(error = %err, "failed to close webrtc peer during cleanup");
+            }
+        }
+    }
+}
+
+impl Drop for PeerCloseGuard {
+    fn drop(&mut self) {
+        if let Some(peer) = self.peer.take() {
+            peer.mark_closed();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Err(err) = peer.close_peer().await {
+                        warn!(error = %err, "failed to close webrtc peer after request drop");
+                    }
+                });
+            } else {
+                warn!("no tokio runtime available to close dropped webrtc peer");
+            }
+        }
+    }
+}
+
+#[async_trait]
 impl PeerConnectionEventHandler for WebRtcHandler {
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         *self.peer_state.lock().expect("lock peer state") = state;
@@ -329,7 +394,7 @@ pub async fn webrtc_post(
     setting_engine = setting_engine.with_network_types(vec![NetworkType::Udp4]);
 
     // Create video
-    let mut video_channel = VideoChannel::new(
+    let video_channel = VideoChannel::new(
         &offer_sdp,
         session.preferred_codecs.unwrap_or(VideoFormats::all()),
     )?;
@@ -424,11 +489,55 @@ pub async fn webrtc_post(
 
     info!("created server webrtc peer");
 
+    let mut peer_guard = PeerCloseGuard::new(Arc::new(LivePeer {
+        peer: peer.clone(),
+        handler: handler.clone(),
+    }));
+
+    match setup_webrtc_peer(
+        &app,
+        &mut user,
+        &mut client,
+        app_id,
+        offer,
+        &offer_sdp,
+        session,
+        video_channel,
+        peer,
+        handler,
+        on_data_channel,
+        on_track,
+    )
+    .await
+    {
+        Ok(response) => {
+            peer_guard.disarm();
+            Ok(response)
+        }
+        Err(err) => {
+            peer_guard.close_now().await;
+            Err(err)
+        }
+    }
+}
+
+async fn setup_webrtc_peer(
+    app: &Data<App>,
+    user: &mut AuthenticatedUser,
+    client: &mut MoonlightClient,
+    app_id: AppId,
+    offer: RTCSessionDescription,
+    offer_sdp: &Session,
+    session: WebRTCSessionOffer,
+    mut video_channel: VideoChannel,
+    peer: Arc<dyn PeerConnection>,
+    handler: Arc<WebRtcHandler>,
+    on_data_channel: mpsc::UnboundedReceiver<Arc<dyn DataChannel>>,
+    on_track: mpsc::UnboundedReceiver<Arc<dyn TrackRemote>>,
+) -> Result<HttpResponse, AppError> {
     // Set remote description
     if let Err(err) = peer.set_remote_description(offer.clone()).await {
         error!(error = %err, description = %offer, "failed to set remote description");
-
-        peer.close().await?;
         return Err(err.into());
     }
 
@@ -443,7 +552,7 @@ pub async fn webrtc_post(
         });
 
     // TODO: query microphone support
-    let mic_channel = MicChannel::new(&offer_sdp).await;
+    let mic_channel = MicChannel::new(offer_sdp).await;
 
     // TODO: query audio support
     let audio_config = Some(AudioConfig::STEREO);
@@ -522,8 +631,6 @@ pub async fn webrtc_post(
         Ok(value) => value,
         Err(err) => {
             error!(error = %err, "failed to add audio track to webrtc peer");
-
-            peer.close().await?;
             return Err(err);
         }
     };
@@ -532,20 +639,15 @@ pub async fn webrtc_post(
         .await
     {
         error!(error = %err, "failed to add video track to webrtc peer");
-
-        peer.close().await?;
         return Err(err);
     }
 
     info!("started moonlight stream");
 
     // -- Create control channel
-    let result = ControlChannel::new(&*peer).await;
-    let control_channel = match result {
+    let control_channel = match ControlChannel::new(&*peer).await {
         Err(err) => {
             error!("failed to add control stream to webrtc peer");
-
-            peer.close().await?;
             return Err(err);
         }
         Ok(value) => value,
@@ -558,8 +660,6 @@ pub async fn webrtc_post(
 
     if let Err(err) = peer.set_local_description(answer.clone()).await {
         error!(error = %err, description = %answer, "failed to set local description");
-
-        peer.close().await?;
         return Err(err.into());
     }
 
@@ -600,7 +700,7 @@ pub async fn webrtc_post(
         .instrument(debug_span!("moonlight stream"))
     });
 
-    // Wait for ice gathering to complete or 10 seconds to pass
+    // Wait for ice gathering to complete or 4 seconds to pass
     select! {
         _ = handler.on_ice_gathering_finished.notified() => {},
         _ = sleep(Duration::from_secs(4)) => {
@@ -633,14 +733,7 @@ pub async fn webrtc_post(
 
     // Add stream to the list of streams
     let (event_sender, mut event_receiver) = mpsc::channel(20);
-    let stream = match Stream::new(&app, &user, event_sender).await {
-        Ok(value) => value,
-        Err(err) => {
-            // TODO: cleanup the stream
-
-            return Err(err);
-        }
-    };
+    let stream = Stream::new(app, user, event_sender).await?;
     let stream_id = stream.id();
     debug!(stream_id = ?stream_id, "registered stream inside of the app");
 
@@ -778,4 +871,81 @@ pub async fn webrtc_delete(
     Ok(HttpResponse::Ok()
         .finish()
         .set_body(BoxBody::new("stream not found")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MockPeer {
+        close_count: AtomicUsize,
+        marked_closed: AtomicBool,
+        closed_notify: Notify,
+    }
+
+    impl MockPeer {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                close_count: AtomicUsize::new(0),
+                marked_closed: AtomicBool::new(false),
+                closed_notify: Notify::new(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ClosablePeer for MockPeer {
+        async fn close_peer(&self) -> Result<(), webrtc::error::Error> {
+            self.close_count.fetch_add(1, Ordering::SeqCst);
+            self.closed_notify.notify_waiters();
+            Ok(())
+        }
+
+        fn mark_closed(&self) {
+            self.marked_closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_close_guard_closes_once_on_close_now() {
+        let peer = MockPeer::new();
+        let mut guard = PeerCloseGuard::new(peer.clone());
+
+        guard.close_now().await;
+        guard.close_now().await;
+        drop(guard);
+
+        assert!(peer.marked_closed.load(Ordering::SeqCst));
+        assert_eq!(peer.close_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn peer_close_guard_does_not_close_after_disarm() {
+        let peer = MockPeer::new();
+        let mut guard = PeerCloseGuard::new(peer.clone());
+        guard.disarm();
+        drop(guard);
+
+        tokio::task::yield_now().await;
+
+        assert!(!peer.marked_closed.load(Ordering::SeqCst));
+        assert_eq!(peer.close_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn peer_close_guard_closes_async_when_dropped_armed() {
+        let peer = MockPeer::new();
+        let notified = peer.closed_notify.notified();
+        {
+            let _guard = PeerCloseGuard::new(peer.clone());
+        }
+
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("armed drop should spawn peer close");
+
+        assert!(peer.marked_closed.load(Ordering::SeqCst));
+        assert_eq!(peer.close_count.load(Ordering::SeqCst), 1);
+    }
 }

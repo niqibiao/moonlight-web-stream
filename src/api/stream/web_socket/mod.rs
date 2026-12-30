@@ -1,4 +1,11 @@
-use std::{pin::pin, time::Duration};
+use std::{
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use crate::api::{
     bindings::{
@@ -34,7 +41,10 @@ use moonlight_common::{
 };
 use tokio::{
     select,
-    sync::mpsc::{UnboundedSender, unbounded_channel},
+    sync::mpsc::{
+        Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, error::TrySendError,
+        unbounded_channel,
+    },
     time::{Instant, interval, sleep},
 };
 use tracing::{Instrument, debug, debug_span, error, info, instrument, trace, warn};
@@ -45,23 +55,118 @@ use crate::{
 };
 
 /// Queue delay below which the client has caught up and video is sent again.
-const RESUME_DELAY: Duration = Duration::from_millis(50);
+const RESUME_DELAY: Duration = Duration::from_millis(100);
 /// Minimum time between idr requests while video is dropped.
 const IDR_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
-/// If the delay is still high after dropping video for this long, nothing is queued anymore
-/// and the latency of the link itself has changed.
-// ponytail: fixed timeout, a slow link with a large send buffer can take longer to drain
-const REBASE_AFTER: Duration = Duration::from_millis(500);
-/// After resuming, the idr itself briefly raises the delay, so only severe delay drops video again.
-const RESUME_GRACE: Duration = Duration::from_millis(300);
+/// If the delay is still high after dropping video for this long (with at least one pong received),
+/// nothing is queued anymore and the latency of the link itself has changed.
+const REBASE_AFTER: Duration = Duration::from_millis(350);
+/// After resuming, the idr burst briefly raises the delay, so only severe delay drops video again.
+const RESUME_GRACE: Duration = Duration::from_millis(1000);
+/// Bounded capacity for queued video frames so stale backlog cannot pile up unboundedly.
+const VIDEO_SEND_QUEUE_CAPACITY: usize = 4;
 
 mod delay_controller;
 
-enum WsData {
+enum WsPriorityData {
     Ping(Bytes),
     Bytes(Bytes),
-    Video(Bytes),
     Text(String),
+}
+
+struct WsVideoFrame {
+    generation: u64,
+    bytes: Bytes,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WsOutgoing {
+    Ping(Bytes),
+    Binary(Bytes),
+    Text(String),
+}
+
+#[derive(Clone)]
+struct WsSender {
+    priority_tx: UnboundedSender<WsPriorityData>,
+    video_tx: Sender<WsVideoFrame>,
+    video_generation: Arc<AtomicU64>,
+}
+
+impl WsSender {
+    fn channel() -> (
+        Self,
+        UnboundedReceiver<WsPriorityData>,
+        Receiver<WsVideoFrame>,
+        Arc<AtomicU64>,
+    ) {
+        let (priority_tx, priority_rx) = unbounded_channel();
+        let (video_tx, video_rx) = channel(VIDEO_SEND_QUEUE_CAPACITY);
+        let video_generation = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                priority_tx,
+                video_tx,
+                video_generation: video_generation.clone(),
+            },
+            priority_rx,
+            video_rx,
+            video_generation,
+        )
+    }
+
+    fn send_priority(&self, data: WsPriorityData) -> bool {
+        self.priority_tx.send(data).is_ok()
+    }
+
+    fn set_video_generation(&self, generation: u64) {
+        self.video_generation.store(generation, Ordering::Release);
+    }
+
+    fn try_send_video(
+        &self,
+        generation: u64,
+        bytes: Bytes,
+    ) -> Result<(), TrySendError<WsVideoFrame>> {
+        self.video_tx.try_send(WsVideoFrame { generation, bytes })
+    }
+}
+
+async fn run_ws_sender_loop(
+    priority_rx: &mut UnboundedReceiver<WsPriorityData>,
+    video_rx: &mut Receiver<WsVideoFrame>,
+    video_generation: &AtomicU64,
+    mut send_fn: impl AsyncFnMut(WsOutgoing) -> bool,
+) {
+    let mut video_open = true;
+
+    loop {
+        let outgoing = select! {
+            biased;
+            data = priority_rx.recv() => match data {
+                Some(WsPriorityData::Ping(bytes)) => WsOutgoing::Ping(bytes),
+                Some(WsPriorityData::Bytes(bytes)) => WsOutgoing::Binary(bytes),
+                Some(WsPriorityData::Text(text)) => WsOutgoing::Text(text),
+                None => break,
+            },
+            frame = video_rx.recv(), if video_open => match frame {
+                Some(frame) => {
+                    if frame.generation != video_generation.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    WsOutgoing::Binary(frame.bytes)
+                }
+                None => {
+                    video_open = false;
+                    continue;
+                }
+            },
+        };
+
+        if !send_fn(outgoing).await {
+            break;
+        }
+    }
 }
 
 #[get("/host/stream/web_socket")]
@@ -84,29 +189,23 @@ pub async fn web_socket_stream(
     // upgrade connection to web socket connection
     let (res, mut ws_sender, ws_receiver) = actix_ws::handle(&req, body_stream)?;
 
-    // Create custom send task
-    let (mut ws_channel_sender, mut ws_channel_receiver) = unbounded_channel();
+    // Create custom prioritized send task: priority queue (ping/control/audio/text)
+    // is drained before the bounded, generation-tagged video queue.
+    let (mut ws_channel_sender, mut priority_rx, mut video_rx, video_gen_sender) =
+        WsSender::channel();
     spawn(
         async move {
-            while let Some(data) = ws_channel_receiver.recv().await {
-                match data {
-                    WsData::Bytes(bytes) | WsData::Video(bytes) => {
-                        if ws_sender.binary(bytes).await.is_err() {
-                            break;
-                        }
-                    }
-                    WsData::Text(text) => {
-                        if ws_sender.text(text).await.is_err() {
-                            break;
-                        }
-                    }
-                    WsData::Ping(bytes) => {
-                        if ws_sender.ping(&bytes).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
+            run_ws_sender_loop(
+                &mut priority_rx,
+                &mut video_rx,
+                &video_gen_sender,
+                async |msg| match msg {
+                    WsOutgoing::Binary(bytes) => ws_sender.binary(bytes).await.is_ok(),
+                    WsOutgoing::Text(text) => ws_sender.text(text).await.is_ok(),
+                    WsOutgoing::Ping(bytes) => ws_sender.ping(&bytes).await.is_ok(),
+                },
+            )
+            .await;
 
             debug!("stopped web socket sending task");
         }
@@ -146,7 +245,7 @@ pub async fn web_socket_stream(
 
 async fn handle_ws(
     mut user: AuthenticatedUser,
-    ws_sender: &mut UnboundedSender<WsData>,
+    ws_sender: &mut WsSender,
     mut ws_receiver: MessageStream,
 ) -> Result<(), AppError> {
     let control_config = create_control_packet_config();
@@ -298,7 +397,7 @@ async fn handle_ws(
 }
 
 async fn ws_loop(
-    ws_sender: &mut UnboundedSender<WsData>,
+    ws_sender: &mut WsSender,
     mut ws_receiver: MessageStream,
     mut stream: MoonlightStream,
     control_config: ControlPacketConfig,
@@ -308,8 +407,12 @@ async fn ws_loop(
     let mut ping_ticker = pin!(interval(Duration::from_millis(100)));
     let mut delay_controller = DelayController::default();
 
-    let mut dropping_video = false; // dropping by default to get rtt
+    let mut dropping_video = false;
     let mut dropping_video_since: Option<Instant> = None;
+    let mut pongs_since_drop: u32 = 0;
+    let mut video_generation: u64 = 0;
+    let mut dropped_video_frames: u32 = 0;
+    let mut freeze_count: u32 = 0;
     let mut last_idr_request = Instant::now();
     let mut resumed_at = Instant::now();
     let mut ws_stopped = false;
@@ -342,7 +445,7 @@ async fn ws_loop(
                             continue;
                         }
 
-                        if ws_sender.send(WsData::Bytes(buffer.into())).is_err() {
+                        if !ws_sender.send_priority(WsPriorityData::Bytes(buffer.into())) {
                             warn!("failed to relay audio packet");
                         }
                     }
@@ -364,6 +467,7 @@ async fn ws_loop(
                         if let Some(since) = dropping_video_since {
                             // A stalled client is behind, not on a slower link, so only answered pings may move the base.
                             if now.duration_since(since) >= REBASE_AFTER
+                                && pongs_since_drop >= 1
                                 && delay_controller.queue_delay(now) > RESUME_DELAY
                                 && !delay_controller.is_stalled(now)
                             {
@@ -377,8 +481,10 @@ async fn ws_loop(
                                 info!(dropped_for = ?now.duration_since(since), "web socket client caught up, resuming video");
 
                                 dropping_video_since = None;
+                                pongs_since_drop = 0;
                                 resumed_at = now;
                                 dropping_video = false;
+                                delay_controller.reset_congestion();
                             } else {
                                 // Only request an idr once the queue has drained, an earlier one would be dropped too.
                                 if caught_up && now.duration_since(last_idr_request) >= IDR_REQUEST_INTERVAL {
@@ -388,21 +494,42 @@ async fn ws_loop(
                                         warn!(error = %err, "failed to request idr");
                                     }
                                 }
+                                dropped_video_frames = dropped_video_frames.saturating_add(1);
                                 continue;
                             }
-                        } else if match delay_controller.delay_state(now) {
-                            DelayState::Normal => false,
-                            DelayState::Congested => now.duration_since(resumed_at) >= RESUME_GRACE,
-                            DelayState::Severe => true,
-                        } {
-                            warn!(queue_delay = ?delay_controller.queue_delay(now), "web socket client is behind, dropping video until it caught up");
+                        } else {
+                            let in_resume_grace = now.duration_since(resumed_at) < RESUME_GRACE;
+                            if in_resume_grace {
+                                // Prevent the post-IDR burst from accruing sustain time during grace.
+                                delay_controller.reset_congestion();
+                            }
 
-                            dropping_video_since = Some(now);
-                            dropping_video = true;
-                            continue;
+                            let should_drop = match delay_controller.delay_state(now) {
+                                DelayState::Normal => false,
+                                DelayState::Congested => !in_resume_grace,
+                                DelayState::Severe => true,
+                            };
+
+                            if should_drop {
+                                warn!(
+                                    reason = "delay_controller",
+                                    queue_delay = ?delay_controller.queue_delay(now),
+                                    "web socket client is behind, dropping video until it caught up"
+                                );
+
+                                video_generation = video_generation.wrapping_add(1);
+                                ws_sender.set_video_generation(video_generation);
+                                dropping_video_since = Some(now);
+                                pongs_since_drop = 0;
+                                dropping_video = true;
+                                freeze_count = freeze_count.saturating_add(1);
+                                dropped_video_frames = dropped_video_frames.saturating_add(1);
+                                continue;
+                            }
                         }
 
                         if dropping_video {
+                            dropped_video_frames = dropped_video_frames.saturating_add(1);
                             continue;
                         }
 
@@ -432,8 +559,26 @@ async fn ws_loop(
                             &(frame.metadata.timestamp.as_micros() as u32).to_be_bytes(),
                         );
 
-                        if ws_sender.send(WsData::Video(packet_buffer.into())).is_err() {
-                            warn!("failed to relay video packet");
+                        match ws_sender.try_send_video(video_generation, packet_buffer.into()) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(_)) => {
+                                warn!(
+                                    reason = "send_queue_full",
+                                    queue_delay = ?delay_controller.queue_delay(now),
+                                    "web socket video send queue is full, dropping video until it caught up"
+                                );
+
+                                video_generation = video_generation.wrapping_add(1);
+                                ws_sender.set_video_generation(video_generation);
+                                dropping_video_since = Some(now);
+                                pongs_since_drop = 0;
+                                dropping_video = true;
+                                freeze_count = freeze_count.saturating_add(1);
+                                dropped_video_frames = dropped_video_frames.saturating_add(1);
+                            }
+                            Err(TrySendError::Closed(_)) => {
+                                warn!("failed to relay video packet");
+                            }
                         }
                     }
                     MoonlightStreamEvent::Control(ControlStreamEvent::Packet(packet)) => {
@@ -448,7 +593,7 @@ async fn ws_loop(
 
                         buffer.truncate(1 + packet_len);
 
-                        if ws_sender.send(WsData::Bytes(buffer.into())).is_err() {
+                        if !ws_sender.send_priority(WsPriorityData::Bytes(buffer.into())) {
                             warn!(packet = ?packet, "failed to relay control packet");
                         }
                     }
@@ -459,7 +604,7 @@ async fn ws_loop(
             _ = ping_ticker.tick() => {
                 let bytes = delay_controller.on_ping_send(Instant::now());
 
-                if ws_sender.send(WsData::Ping(bytes)).is_err() {
+                if !ws_sender.send_priority(WsPriorityData::Ping(bytes)) {
                     warn!("failed to send ping");
                 }
             }
@@ -473,11 +618,22 @@ async fn ws_loop(
                     }
                 };
 
+                let now = Instant::now();
                 send_ws_message(
                     ws_sender,
                     WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::RelayRtt {
                         rtt_ms: rtt.rtt.as_millis() as u32,
                         rtt_variance_ms: rtt.rtt_variance.as_millis() as u32,
+                    })
+                );
+                send_ws_message(
+                    ws_sender,
+                    WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::WebSocketStats {
+                        rtt_ms: delay_controller.latest_rtt().as_millis() as u32,
+                        base_rtt_ms: delay_controller.base_rtt().unwrap_or_default().as_millis() as u32,
+                        queue_delay_ms: delay_controller.queue_delay(now).as_millis() as u32,
+                        dropped_video_frames,
+                        freeze_count,
                     })
                 );
             }
@@ -526,7 +682,21 @@ async fn ws_loop(
                         }
                     }
                     Message::Pong(bytes) => {
-                        delay_controller.on_pong_receive(&bytes, Instant::now());
+                        let now = Instant::now();
+                        delay_controller.on_pong_receive(&bytes, now);
+                        delay_controller.update(now);
+
+                        if dropping_video_since.is_some() {
+                            pongs_since_drop = pongs_since_drop.saturating_add(1);
+                            if delay_controller.queue_delay(now) <= RESUME_DELAY
+                                && now.duration_since(last_idr_request) >= IDR_REQUEST_INTERVAL
+                            {
+                                last_idr_request = now;
+                                if let Err(err) = stream.send_raw(ControlPacket::RequestIdr) {
+                                    warn!(error = %err, "failed to request idr");
+                                }
+                            }
+                        }
                     }
                     Message::Close(_) => {
                         // The client closed the web socket. Stop the host stream,
@@ -546,10 +716,7 @@ async fn ws_loop(
     Ok(())
 }
 
-fn send_ws_message(
-    sender: &mut UnboundedSender<WsData>,
-    message: WebSocketClientboundMessage,
-) -> bool {
+fn send_ws_message(sender: &mut WsSender, message: WebSocketClientboundMessage) -> bool {
     trace!(message = ?message, "sending text message to client");
 
     let text = match serde_json::to_string(&message) {
@@ -560,8 +727,8 @@ fn send_ws_message(
         }
     };
 
-    if let Err(err) = sender.send(WsData::Text(text)) {
-        warn!(error = %err, "failed to send web socket message");
+    if !sender.send_priority(WsPriorityData::Text(text)) {
+        warn!("failed to send web socket message");
         return false;
     }
 
@@ -621,5 +788,66 @@ mod tests {
         let preferred = VideoFormats::AV1_MAIN8.bits();
 
         assert!(resolve_supported_video_formats(supported, preferred).is_empty());
+    }
+
+    #[tokio::test]
+    async fn ws_sender_prioritizes_control_and_drops_stale_video_generations() {
+        let (sender, mut priority_rx, mut video_rx, video_gen) = WsSender::channel();
+
+        // Queue stale video frame (gen 0), then bump generation to 1 and enqueue a fresh IDR.
+        sender
+            .try_send_video(0, Bytes::from_static(b"stale-v0"))
+            .expect("enqueue stale video frame");
+        sender.set_video_generation(1);
+        sender
+            .try_send_video(1, Bytes::from_static(b"fresh-v1"))
+            .expect("enqueue fresh video frame");
+        assert!(sender.send_priority(WsPriorityData::Ping(Bytes::from_static(b"p1"))));
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let mut done_tx = Some(done_tx);
+        let mut sent = Vec::new();
+        {
+            let loop_fut =
+                run_ws_sender_loop(&mut priority_rx, &mut video_rx, &video_gen, async |msg| {
+                    sent.push(msg);
+                    if sent.len() == 2
+                        && let Some(tx) = done_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    true
+                });
+            tokio::select! {
+                _ = loop_fut => {},
+                _ = done_rx => {},
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    panic!("sender loop did not emit expected messages in time");
+                }
+            }
+        }
+        drop(sender);
+
+        assert_eq!(
+            sent,
+            vec![
+                WsOutgoing::Ping(Bytes::from_static(b"p1")),
+                WsOutgoing::Binary(Bytes::from_static(b"fresh-v1")),
+            ]
+        );
+    }
+
+    #[test]
+    fn ws_sender_video_queue_is_bounded() {
+        let (sender, _priority_rx, _video_rx, _video_gen) = WsSender::channel();
+
+        for i in 0..VIDEO_SEND_QUEUE_CAPACITY {
+            assert!(sender.try_send_video(0, Bytes::from(vec![i as u8])).is_ok());
+        }
+
+        assert!(matches!(
+            sender.try_send_video(0, Bytes::from_static(b"overflow")),
+            Err(TrySendError::Full(_))
+        ));
     }
 }
