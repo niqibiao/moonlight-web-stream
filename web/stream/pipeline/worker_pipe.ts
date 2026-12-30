@@ -10,7 +10,68 @@ export function createPipelineWorker(): Worker | null {
         return null
     }
 
-    return new Worker(new URL("./worker", import.meta.url), { type: "module" })
+    return new Worker(new URL(/* webpackChunkName: "pipeline-worker" */ "./worker", import.meta.url), { type: "module" })
+}
+
+type PendingProbe = {
+    resolve: (info: PipeInfo) => void
+}
+
+let sharedProbeWorker: Worker | null = null
+let nextProbeRequestId = 1
+const pendingProbes = new Map<number, PendingProbe>()
+
+function teardownProbeWorker(fallback?: PipeInfo) {
+    if (sharedProbeWorker) {
+        sharedProbeWorker.terminate()
+        sharedProbeWorker = null
+    }
+    if (fallback) {
+        for (const pending of pendingProbes.values()) {
+            pending.resolve(fallback)
+        }
+        pendingProbes.clear()
+    }
+}
+
+function getSharedProbeWorker(): Worker | null {
+    if (sharedProbeWorker) {
+        return sharedProbeWorker
+    }
+    const worker = createPipelineWorker()
+    if (!worker) {
+        return null
+    }
+
+    worker.onmessage = (event) => {
+        const message = event.data as ToMainMessage
+        if ("checkSupport" in message) {
+            if (message.requestId != null) {
+                const pending = pendingProbes.get(message.requestId)
+                if (pending) {
+                    pendingProbes.delete(message.requestId)
+                    pending.resolve(message.checkSupport)
+                }
+            }
+            if (pendingProbes.size == 0) {
+                teardownProbeWorker()
+            }
+        } else if ("log" in message) {
+            console.debug("[pipeline-probe]", message.log)
+        } else {
+            console.warn("Unexpected message from pipeline probe worker", message)
+        }
+    }
+    worker.onerror = (event) => {
+        console.warn("Pipeline probe worker failed", event)
+        teardownProbeWorker({ environmentSupported: false })
+    }
+    worker.onmessageerror = () => {
+        teardownProbeWorker({ environmentSupported: false })
+    }
+
+    sharedProbeWorker = worker
+    return worker
 }
 
 export interface WorkerReceiver extends Pipe {
@@ -19,32 +80,22 @@ export interface WorkerReceiver extends Pipe {
 
 export class WorkerPipe implements WorkerReceiver {
     protected static async getInfoInternal(pipeline: Pipeline): Promise<PipeInfo> {
-        const worker = createPipelineWorker()
+        const worker = getSharedProbeWorker()
         if (!worker) {
             return {
                 environmentSupported: false
             }
         }
 
-        const sendMessage: ToWorkerMessage = { checkSupport: pipeline }
-        worker.postMessage(sendMessage)
-
-        const info = await new Promise<PipeInfo>((resolve, reject) => {
-            worker.onmessage = (event) => {
-                const message = event.data as ToMainMessage
-
-                if ("checkSupport" in message) {
-                    resolve(message.checkSupport)
-                } else if ("log" in message) {
-                    throw message.log
-                } else {
-                    throw "Failed to get info about worker pipeline because it returned a wrong message"
-                }
-            }
-            worker.onerror = reject
+        const requestId = nextProbeRequestId++
+        const infoPromise = new Promise<PipeInfo>(resolve => {
+            pendingProbes.set(requestId, { resolve })
         })
 
-        return info
+        const sendMessage: ToWorkerMessage = { checkSupport: pipeline, requestId }
+        worker.postMessage(sendMessage)
+
+        return await infoPromise
     }
 
     readonly implementationName: string

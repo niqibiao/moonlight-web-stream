@@ -9,6 +9,17 @@ import { StatValue } from "../stats"
 import { createSupportedVideoFormatsBits, getSelectedVideoCodec } from "../video"
 import { generateControlPacketConfig, IControlStream, Transport, TransportAudioType, TransportConnectData, TransportOptions, TransportShutdown, TransportVideoType } from "./index"
 
+const INPUT_BATCH_INTERVAL_MS = 8
+const MAX_CONTROL_BUFFERED_BYTES = 64 * 1024
+
+type WsDelayStats = {
+    rtt_ms: number
+    base_rtt_ms: number
+    queue_delay_ms: number
+    dropped_video_frames: number
+    freeze_count: number
+}
+
 export class WebSocketTransport implements Transport {
     readonly implementationName: string = "web_socket"
 
@@ -109,6 +120,8 @@ export class WebSocketTransport implements Transport {
                         rttMs: relayRtt.rtt_ms,
                         rttVarianceMs: relayRtt.rtt_variance_ms
                     }
+                } else if ("WebSocketStats" in message.Stats) {
+                    this.wsDelayStats = message.Stats.WebSocketStats
                 }
             } else if ("HostError" in message) {
                 this.logger?.debug(`Host failed with code ${message.HostError.code}${message.HostError.reason ? `: ${message.HostError.reason}` : ""}`, { type: "fatalDescription" })
@@ -122,15 +135,28 @@ export class WebSocketTransport implements Transport {
             if (channel == WebSocketChannel.CONTROL) {
                 this.controlStream.onRawPacket(view.subarray(1))
             } else if (channel == WebSocketChannel.VIDEO) {
-                this.videoPipeline?.submitData(view.subarray(1))
-                if (this.videoPipeline && "pollRequestIdr" in this.videoPipeline && typeof this.videoPipeline.pollRequestIdr == "function" && this.videoPipeline.pollRequestIdr()) {
-                    this.logger?.debug("requesting idr")
-
-                    this.controlStream.sendRaw(new ControlPacket.RequestIdr())
+                const payload = view.subarray(1)
+                if (!this.videoPipeline) {
+                    if (payload.length > 0 && payload[0] !== 0) {
+                        this.prePipelineVideoFrames = [payload]
+                    } else if (this.prePipelineVideoFrames.length > 0 && this.prePipelineVideoFrames.length < 30) {
+                        this.prePipelineVideoFrames.push(payload)
+                    }
+                    return
                 }
+                this.submitVideoPayload(payload)
             } else if (channel == WebSocketChannel.AUDIO) {
                 this.audioPipeline?.submitData(view.subarray(1))
             }
+        }
+    }
+
+    private submitVideoPayload(payload: Uint8Array<ArrayBuffer>) {
+        this.videoPipeline?.submitData(payload)
+        if (this.videoPipeline && "pollRequestIdr" in this.videoPipeline && typeof this.videoPipeline.pollRequestIdr == "function" && this.videoPipeline.pollRequestIdr()) {
+            this.logger?.debug("requesting idr")
+
+            this.controlStream.sendRaw(new ControlPacket.RequestIdr())
         }
     }
 
@@ -165,8 +191,10 @@ export class WebSocketTransport implements Transport {
     }
 
     private videoPipeline: DataPipe | null = null
+    private pendingVideoPipeline: DataPipe | null = null
+    private prePipelineVideoFrames: Array<Uint8Array<ArrayBuffer>> = []
 
-    async connectVideoPipeline(pipeline: Pipeline): Promise<Pipe> {
+    async connectVideoPipeline(pipeline: Pipeline, rendererOptions?: unknown): Promise<Pipe> {
         if (!this.connectData) {
             throw "web socket stream not yet connected!"
         }
@@ -177,8 +205,25 @@ export class WebSocketTransport implements Transport {
             throw "error"
         }
 
-        this.videoPipeline = await buildPipeline(pipeline, this.logger) as DataPipe
-        return this.videoPipeline
+        this.pendingVideoPipeline = await buildPipeline(pipeline, this.logger, rendererOptions) as DataPipe
+        if (!this.pendingVideoPipeline) {
+            throw "failed to build web socket video pipeline"
+        }
+        return this.pendingVideoPipeline
+    }
+
+    onVideoPipelineReady(): void {
+        if (!this.pendingVideoPipeline) {
+            return
+        }
+
+        this.videoPipeline = this.pendingVideoPipeline
+        this.pendingVideoPipeline = null
+
+        const buffered = this.prePipelineVideoFrames.splice(0)
+        for (const payload of buffered) {
+            this.submitVideoPayload(payload)
+        }
     }
 
     private audioPipeline: DataPipe | null = null
@@ -204,6 +249,7 @@ export class WebSocketTransport implements Transport {
     }
 
     private relayStats: { rttMs: number, rttVarianceMs: number } | null = null
+    private wsDelayStats: WsDelayStats | null = null
     async getStats(): Promise<Record<string, StatValue>> {
         const out: Record<string, StatValue> = {}
 
@@ -216,7 +262,17 @@ export class WebSocketTransport implements Transport {
             out.hostToRelayRttMs = this.relayStats.rttMs
             out.hostToRelayRttVarianceMs = this.relayStats.rttVarianceMs
         }
-        out.relayToClientRttMs = await this.doPing()
+        if (this.wsDelayStats) {
+            out.wsRttMs = this.wsDelayStats.rtt_ms
+            out.wsBaseRttMs = this.wsDelayStats.base_rtt_ms
+            out.wsQueueDelayMs = this.wsDelayStats.queue_delay_ms
+            out.wsDroppedVideoFrames = this.wsDelayStats.dropped_video_frames
+            out.wsFreezeCount = this.wsDelayStats.freeze_count
+        }
+        out.wsBufferedBytes = this.ws.bufferedAmount
+        if (this.ws.readyState == WebSocket.OPEN) {
+            out.relayToClientRttMs = await this.doPing()
+        }
 
         return out
     }
@@ -264,8 +320,16 @@ export class WebSocketTransport implements Transport {
 
     private dispatchedClosed: boolean = false
     async close(): Promise<void> {
+        this.controlStream.close()
+        if (this.pongReceiveResolve) {
+            const resolve = this.pongReceiveResolve
+            this.pongReceiveResolve = null
+            this.onPongPromise = null
+            resolve()
+        }
         this.ws.close()
         if (!this.dispatchedClosed && this.onclose) {
+            this.dispatchedClosed = true
             if (this.wasConnected) {
                 this.onclose("failed")
             } else {
@@ -292,12 +356,37 @@ class WebSocketControlStream implements IControlStream {
 
     send(input: ClientInputEvent): void {
         const sendNow = this.batcher.batchInput(input)
-        for (const packet of sendNow) {
-            this.sendRaw(packet)
+        if (sendNow.length > 0) {
+            // Preserve ordering so clicks/keys land at the latest queued pointer coordinates.
+            this.flushBatchedInputs(true)
+            for (const packet of sendNow) {
+                this.sendRaw(packet)
+            }
+            return
+        }
+
+        if (!this.batcher.isDirty()) {
+            return
         }
 
         if (this.batchSendTimeout == null) {
-            globalObject().setTimeout(this.boundSendBatchedInputs, 1)
+            // Leading-edge dispatch for immediate response, then coalesce bursts at <=125Hz.
+            this.flushBatchedInputs(false)
+            this.batchSendTimeout = globalObject().setTimeout(this.boundSendBatchedInputs, INPUT_BATCH_INTERVAL_MS)
+        }
+    }
+
+    private flushBatchedInputs(force: boolean) {
+        if (!this.batcher.isDirty()) {
+            return
+        }
+        if (!force && this.ws.readyState == WebSocket.OPEN && this.ws.bufferedAmount > MAX_CONTROL_BUFFERED_BYTES) {
+            return
+        }
+
+        const packets = this.batcher.removeBatchedInputs()
+        for (const packet of packets) {
+            this.sendRaw(packet)
         }
     }
 
@@ -327,6 +416,7 @@ class WebSocketControlStream implements IControlStream {
         const packetView = new Uint8Array(packetBuffer)
 
         const message = new Uint8Array(1 + packetView.length)
+        message[0] = WebSocketChannel.CONTROL
         message.set(packetView, 1)
 
         this.ws.send(message)
@@ -343,15 +433,19 @@ class WebSocketControlStream implements IControlStream {
 
     private boundSendBatchedInputs = this.sendBatchedInputs.bind(this)
     private sendBatchedInputs() {
+        this.batchSendTimeout = null
+        if (!this.batcher.isDirty()) {
+            return
+        }
+
+        this.flushBatchedInputs(false)
+        this.batchSendTimeout = globalObject().setTimeout(this.boundSendBatchedInputs, INPUT_BATCH_INTERVAL_MS)
+    }
+
+    close(): void {
         if (this.batchSendTimeout != null) {
             globalObject().clearTimeout(this.batchSendTimeout)
-        }
-        this.batchSendTimeout = null
-
-        const packets = this.batcher.removeBatchedInputs()
-
-        for (const packet of packets) {
-            this.sendRaw(packet)
+            this.batchSendTimeout = null
         }
     }
 }

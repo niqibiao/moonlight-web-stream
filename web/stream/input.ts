@@ -364,12 +364,16 @@ export class StreamInput {
         }))
     }
     sendMouseWheel(deltaX: number, deltaY: number) {
-        this.controlStream?.send(new ClientInputEvent.MouseScrollHorizontal({
-            scrollX: deltaX
-        }))
-        this.controlStream?.send(new ClientInputEvent.MouseScrollVertical({
-            scrollY: deltaY
-        }))
+        if (deltaX != 0) {
+            this.controlStream?.send(new ClientInputEvent.MouseScrollHorizontal({
+                scrollX: deltaX
+            }))
+        }
+        if (deltaY != 0) {
+            this.controlStream?.send(new ClientInputEvent.MouseScrollVertical({
+                scrollY: deltaY
+            }))
+        }
     }
 
     private scrollRemainderX = 0
@@ -436,6 +440,10 @@ export class StreamInput {
     // Set when the current gesture has already been consumed by a multi-touch
     // action. This prevents the remaining finger from becoming a click/right-click.
     private touchGestureSuppressClick: boolean = false
+
+    hasActiveTouch(): boolean {
+        return this.primaryTouch != null
+    }
 
     getLocalCursorState(): LocalCursorState {
         if (

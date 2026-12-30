@@ -3,6 +3,7 @@ import { globalObject } from "../../util"
 import { Logger } from "../log"
 import { Pipe, PipeInfo } from "../pipeline/index"
 import { addPipePassthrough } from "../pipeline/pipes"
+import { StatValue } from "../stats"
 import { emptyVideoCodecs, } from "../video"
 import { videoDecoderCodecInBand } from "./codec_level"
 import { CodecStreamTranslator, H264StreamVideoTranslator, H265StreamVideoTranslator, VIDEO_DECODER_CODECS_OUT_OF_BAND } from "./annex_b_translator"
@@ -118,6 +119,15 @@ export class VideoDecoderPipe implements DataVideoRenderer {
     }
 
     private onOutput(frame: VideoFrame) {
+        const submittedAt = this.submitTimes.get(frame.timestamp)
+        if (submittedAt != null) {
+            this.submitTimes.delete(frame.timestamp)
+            const decodeMs = performance.now() - submittedAt
+            this.decodeTimeEwmaMs = this.decodeTimeEwmaMs == null
+                ? decodeMs
+                : this.decodeTimeEwmaMs * 0.8 + decodeMs * 0.2
+        }
+        this.framesDecoded += 1
         this.base.submitFrame(frame)
     }
 
@@ -196,15 +206,40 @@ export class VideoDecoderPipe implements DataVideoRenderer {
         this.decoderSetupFinished = true
 
         if ("setup" in this.base && typeof this.base.setup == "function") {
-            return await this.base.setup(...arguments)
+            await this.base.setup(...arguments)
         }
+        this.flushBufferedUnits()
     }
 
     private decoderSetupFinished = false
-    private requestedIdr = false
+    private lastIdrRequestMs = -Infinity
     private needsKeyFrame = true
+    private droppedDeltaWhileWaitingKeyFrame = 0
+    private framesDecoded = 0
+    private framesDropped = 0
+    private decodeTimeEwmaMs: number | null = null
+    private submitTimes = new Map<number, number>()
 
     private bufferedUnits: Array<VideoDecodeUnit> = []
+    private flushBufferedUnits() {
+        if (this.bufferedUnits.length > 0) {
+            const bufferedUnits = this.bufferedUnits.splice(0)
+            for (const bufferedUnit of bufferedUnits) {
+                this.submitDecodeUnit(bufferedUnit)
+            }
+        }
+    }
+
+    private recordSubmitTime(timestampMicroseconds: number) {
+        if (this.submitTimes.size >= 120) {
+            const oldestKey = this.submitTimes.keys().next().value
+            if (oldestKey !== undefined) {
+                this.submitTimes.delete(oldestKey)
+            }
+        }
+        this.submitTimes.set(timestampMicroseconds, performance.now())
+    }
+
     submitDecodeUnit(unit: VideoDecodeUnit): void {
         if (this.errored) {
             console.debug("Cannot submit video decode unit because the stream errored")
@@ -215,14 +250,11 @@ export class VideoDecoderPipe implements DataVideoRenderer {
             return
         }
 
-        if (this.bufferedUnits.length > 0) {
-            const bufferedUnits = this.bufferedUnits.splice(0)
+        this.flushBufferedUnits()
 
-            for (const bufferedUnit of bufferedUnits) {
-                this.submitDecodeUnit(bufferedUnit)
-            }
+        if (unit.type == "key" && this.decoder.decodeQueueSize > 2) {
+            this.reset()
         }
-
 
         if (this.translator) {
             const value = this.translator.submitDecodeUnit(unit)
@@ -236,19 +268,24 @@ export class VideoDecoderPipe implements DataVideoRenderer {
 
             if (!chunk) {
                 console.debug("No chunk received!")
+                this.droppedDeltaWhileWaitingKeyFrame += 1
+                this.framesDropped += 1
                 return
             }
 
             if (configure) {
                 console.debug("Resetting video decoder config with", configure)
 
+                this.submitTimes.clear()
                 this.decoder.reset()
                 this.decoder.configure(configure)
-
-                // This likely is an idr
-                this.requestedIdr = false
             }
 
+            if (unit.type == "key") {
+                this.droppedDeltaWhileWaitingKeyFrame = 0
+            }
+
+            this.recordSubmitTime(unit.timestampMicroseconds)
             const encodedChunk = new EncodedVideoChunk({
                 type: unit.type,
                 timestamp: unit.timestampMicroseconds,
@@ -258,11 +295,14 @@ export class VideoDecoderPipe implements DataVideoRenderer {
             this.decoder.decode(encodedChunk)
         } else {
             if (unit.type != "key" && this.needsKeyFrame) {
+                this.droppedDeltaWhileWaitingKeyFrame += 1
+                this.framesDropped += 1
                 return
             }
             this.needsKeyFrame = false
-            this.requestedIdr = false
+            this.droppedDeltaWhileWaitingKeyFrame = 0
 
+            this.recordSubmitTime(unit.timestampMicroseconds)
             const chunk = new EncodedVideoChunk({
                 type: unit.type,
                 data: unit.data,
@@ -275,6 +315,8 @@ export class VideoDecoderPipe implements DataVideoRenderer {
     }
 
     private reset() {
+        this.framesDropped += this.decoder.decodeQueueSize
+        this.submitTimes.clear()
         if (!this.translator) {
             this.decoder.reset()
             this.needsKeyFrame = true
@@ -290,18 +332,20 @@ export class VideoDecoderPipe implements DataVideoRenderer {
     }
 
     pollRequestIdr(): boolean {
+        const IDR_REQUEST_COOLDOWN_MS = 500
+        const now = performance.now()
+        const canRequest = now - this.lastIdrRequestMs >= IDR_REQUEST_COOLDOWN_MS
         let requestIdr = false
 
-        const estimatedQueueDelayMs = this.decoder.decodeQueueSize * 1000 / this.fps
-        if (estimatedQueueDelayMs > 200 && this.decoder.decodeQueueSize > 2) {
-            // We have more than 200ms second backlog in the decoder
-            // -> This decoder is ass, request idr, flush that decoder
-
-            if (!this.requestedIdr) {
-                requestIdr = true
-                this.reset()
-            }
+        const estimatedQueueDelayMs = this.fps > 0 ? this.decoder.decodeQueueSize * 1000 / this.fps : 0
+        if (estimatedQueueDelayMs > 200 && this.decoder.decodeQueueSize > 2 && canRequest) {
+            // We have more than 200ms backlog in the decoder -> flush and request an IDR.
+            requestIdr = true
+            this.reset()
             console.debug(`Requesting idr because of decode queue size(${this.decoder.decodeQueueSize}) and estimated delay of the queue: ${estimatedQueueDelayMs}`)
+        } else if (this.needsKeyFrame && this.droppedDeltaWhileWaitingKeyFrame > 0 && canRequest) {
+            requestIdr = true
+            console.debug(`Requesting idr because ${this.droppedDeltaWhileWaitingKeyFrame} delta frames arrived while waiting for keyframe`)
         }
 
         if ("pollRequestIdr" in this.base && typeof this.base.pollRequestIdr == "function") {
@@ -311,10 +355,22 @@ export class VideoDecoderPipe implements DataVideoRenderer {
         }
 
         if (requestIdr) {
-            this.requestedIdr = true
+            this.lastIdrRequestMs = now
         }
 
         return requestIdr
+    }
+
+    async reportStats(statsObject: Record<string, StatValue>): Promise<void> {
+        statsObject.decodeQueueSize = this.decoder.decodeQueueSize
+        statsObject.framesDecoded = this.framesDecoded
+        statsObject.framesDropped = this.framesDropped
+        if (this.decodeTimeEwmaMs != null) {
+            statsObject.decodeTimeMs = this.decodeTimeEwmaMs
+        }
+        if ("reportStats" in this.base && typeof this.base.reportStats == "function") {
+            await this.base.reportStats(statsObject)
+        }
     }
 
     cleanup() {

@@ -1,4 +1,3 @@
-import { ByteBuffer } from "../buffer"
 import { Logger } from "../log"
 import { Pipe, PipeInfo } from "../pipeline/index"
 import { addPipePassthrough, DataPipe } from "../pipeline/pipes"
@@ -24,7 +23,6 @@ export class DepacketizeVideoPipe implements DataPipe {
     private base: DataVideoRenderer
 
     private lastTimestampMicroseconds = 0
-    private buffer = new ByteBuffer(5)
 
     constructor(base: DataVideoRenderer, logger?: Logger) {
         this.implementationName = `depacketize_video -> ${base.implementationName}`
@@ -34,14 +32,12 @@ export class DepacketizeVideoPipe implements DataPipe {
     }
 
     submitData(buffer: Uint8Array) {
-        this.buffer.reset()
+        if (buffer.byteLength < 5) {
+            return
+        }
 
-        this.buffer.putU8Array(buffer.slice(0, 5))
-
-        this.buffer.flip()
-
-        const frameType = this.buffer.getU8()
-        const timestamp = this.buffer.getU32()
+        const frameType = buffer[0]
+        const timestamp = ((buffer[1] << 24) | (buffer[2] << 16) | (buffer[3] << 8) | buffer[4]) >>> 0
 
         // The u32 timestamp wraps (~71 min of microseconds) and resets on
         // host reconnect; a negative delta makes EncodedVideoChunk throw
@@ -49,13 +45,11 @@ export class DepacketizeVideoPipe implements DataPipe {
         const duration = Math.max(0, timestamp - this.lastTimestampMicroseconds)
         this.base.submitDecodeUnit({
             type: frameType == 0 ? "delta" : "key",
-            data: buffer.slice(5),
+            data: buffer.subarray(5),
             durationMicroseconds: duration,
             timestampMicroseconds: timestamp,
         })
         this.lastTimestampMicroseconds = timestamp
-
-        addPipePassthrough(this)
     }
 
     setup(setup: VideoRendererSetup) {

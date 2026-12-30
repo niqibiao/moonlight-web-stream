@@ -223,7 +223,7 @@ class ViewerApp implements Component {
 
                 const text = streamStatsToText(stats.getCurrentStats())
                 this.statsDiv.innerText = text
-            } else {
+            } else if (!this.statsDiv.hidden) {
                 this.statsDiv.hidden = true
             }
         }, 100)
@@ -587,9 +587,16 @@ class ViewerApp implements Component {
     onTouchUpdate() {
         window.requestAnimationFrame(this.onTouchUpdate.bind(this))
 
-        this.stream.getInput().onTouchUpdate(this.getStreamRect())
+        const input = this.stream.getInput()
+        if (input.hasActiveTouch()) {
+            input.onTouchUpdate(this.getStreamRect())
+        }
         this.updateVideoOffset()
-        this.renderLocalTouchCursor()
+        if (input.getLocalCursorState().visible) {
+            this.renderLocalTouchCursor()
+        } else if (!this.localTouchCursorDiv.hidden) {
+            this.localTouchCursorDiv.hidden = true
+        }
     }
     onTouchMove(event: TouchEvent) {
         if (this.pendingAutoFullscreenTouchGesture) {
@@ -974,9 +981,9 @@ class ConnectionInfoModal implements Modal<void> {
             if (message) {
                 this.debugLog(message)
 
-                if (!this.textTy) {
+                if (!this.textTy || !data.additional?.type) {
                     this.text.innerText = message
-                    this.textTy = data.additional?.type ?? null
+                    this.textTy = data.additional?.type ?? this.textTy
                 } else if (data.additional?.type == "fatalDescription" || data.additional?.type == "ifErrorDescription") {
                     if (this.text.innerText) {
                         this.text.innerText += "\n" + message

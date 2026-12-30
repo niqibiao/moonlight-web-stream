@@ -49,11 +49,11 @@ async function startApp() {
         app.setAppState(event.state, false)
     })
 
-    app.forceFetch()
-
     if (lastAppState) {
         app.setAppState(lastAppState)
     }
+
+    app.initialFetch()
 }
 
 startApp()
@@ -177,6 +177,7 @@ class MainApp implements Component {
         this.divElement.appendChild(this.topLine)
         this.divElement.appendChild(this.actionElement)
 
+        this.applyRole(bootstrapRole)
         this.setCurrentDisplay("hosts")
 
         // Context Menu
@@ -382,6 +383,25 @@ class MainApp implements Component {
         this.currentDisplay = display
     }
 
+    async initialFetch() {
+        const promiseUser = this.refreshUserRole()
+
+        await Promise.all([
+            this.hostList.forceFetch(),
+            this.gameList?.forceFetch(),
+        ])
+
+        if (this.currentDisplay == "games"
+            && this.gameList
+            && !this.hostList.getHost(this.gameList.getHostId())) {
+            this.setCurrentDisplay("hosts")
+        }
+
+        await Promise.all([
+            promiseUser,
+            this.refreshGameListActiveGame(),
+        ])
+    }
     async forceFetch() {
         const promiseUser = this.refreshUserRole()
         const promiseRoles = this.refreshUserPermissions()
@@ -432,15 +452,18 @@ class MainApp implements Component {
             this.actionElement.removeChild(this.saveRoleDefaultsButton)
         }
     }
-    private async refreshUserPermissions() {
-        const response = await apiGetRole(this.api, { id: null })
-        this.role = response.role
+    private applyRole(role: DetailedRole) {
+        this.role = role
 
         if (this.role.permissions.allow_add_hosts) {
             this.hostAddButton.disabled = false
         } else {
             this.hostAddButton.disabled = true
         }
+    }
+    private async refreshUserPermissions() {
+        const response = await apiGetRole(this.api, { id: null })
+        this.applyRole(response.role)
     }
     private async refreshGameListActiveGame() {
         const gameList = this.gameList

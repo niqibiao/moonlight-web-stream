@@ -3,7 +3,7 @@ import { VideoDecodeUnit, VideoRendererSetup } from "../video/index"
 import { PipeInfo, Pipeline } from "./index"
 
 export type ToWorkerMessage =
-    { checkSupport: Pipeline } |
+    { checkSupport: Pipeline, requestId?: number } |
     { createPipeline: Pipeline } |
     { input: WorkerMessage }
 
@@ -20,6 +20,6 @@ export type WorkerMessage =
     { canvas: OffscreenCanvas }
 
 export type ToMainMessage =
-    { checkSupport: PipeInfo } |
+    { checkSupport: PipeInfo, requestId?: number } |
     { log: string, info: LogMessageInfo } |
     { output: WorkerMessage }

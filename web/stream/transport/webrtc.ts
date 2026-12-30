@@ -12,6 +12,15 @@ import { StatValue } from "../stats"
 import { TrackVideoRenderer } from "../video/index"
 import { generateControlPacketConfig, IControlStream, Transport, TransportConnectData, TransportOptions, TransportShutdown } from "./index"
 
+const ICE_CANDIDATE_DEBOUNCE_MS = 50
+const FAST_FALLBACK_POLL_MS = 500
+const FAST_FALLBACK_NO_SRFLX_MS = 2500
+const FAST_FALLBACK_NO_RESPONSE_MS = 4500
+
+export type WebRTCTransportOptions = {
+    enableFastFallback?: boolean
+}
+
 export class WebRTCTransport implements Transport {
 
     readonly implementationName: string = "webrtc"
@@ -26,11 +35,18 @@ export class WebRTCTransport implements Transport {
 
     private peer: RTCPeerConnection
     private location: string | null = null
+    private fastFallbackEnabled: boolean
+    private dispatchedClose = false
+    private answerSdpRaw: string | null = null
+    private answerReceivedAtMs: number | null = null
+    private iceFallbackTimer: number | null = null
+    private iceFallbackStopped = false
 
-    constructor(api: Api, configuration: RTCConfiguration, logger?: Logger) {
+    constructor(api: Api, configuration: RTCConfiguration, logger?: Logger, options?: WebRTCTransportOptions) {
         this.logger = logger
 
         this.api = api
+        this.fastFallbackEnabled = options?.enableFastFallback ?? false
 
         // Create peer
         this.peer = new RTCPeerConnection(configuration)
@@ -40,6 +56,7 @@ export class WebRTCTransport implements Transport {
 
         // Set Event Listeners
         this.peer.addEventListener("connectionstatechange", this.onStateChange.bind(this))
+        this.peer.addEventListener("iceconnectionstatechange", this.onIceConnectionStateChange.bind(this))
         this.peer.addEventListener("datachannel", this.onDataChannel.bind(this))
         this.peer.addEventListener("track", this.onTrack.bind(this))
 
@@ -99,6 +116,8 @@ export class WebRTCTransport implements Transport {
         }
 
         this.location = response.location
+        this.answerSdpRaw = response.answerSdp
+        this.answerReceivedAtMs = performance.now()
 
         this.sdpAnswer = webrtcSessionAnswerParse(response.answerSdp)
         this.logger?.debug(`Server responded with extensions ${JSON.stringify(this.sdpAnswer)}`)
@@ -107,6 +126,12 @@ export class WebRTCTransport implements Transport {
             type: "answer",
             sdp: response.answerSdp,
         })
+
+        // Flush any locally gathered candidates immediately after learning the session location.
+        void this.sendIceCandidates()
+        if (this.fastFallbackEnabled) {
+            this.startFastFallbackCheck()
+        }
     }
 
     private connectData: TransportConnectData | null = null
@@ -151,9 +176,20 @@ export class WebRTCTransport implements Transport {
     }
 
     private wasConnected = false
+    private dispatchClose(shutdown: TransportShutdown) {
+        if (this.dispatchedClose) {
+            return
+        }
+        this.dispatchedClose = true
+        this.stopFastFallbackTimer()
+        if (this.onclose) {
+            this.onclose(shutdown)
+        }
+    }
     private onStateChange() {
         if (this.peer.connectionState == "connected") {
             this.wasConnected = true
+            this.stopFastFallbackTimer()
 
             this.generateConnectData().then(connectData => {
                 if (this.onconnect) {
@@ -162,11 +198,85 @@ export class WebRTCTransport implements Transport {
             })
         } else if (this.peer.connectionState == "failed" || this.peer.connectionState == "closed") {
             const shutdown = this.wasConnected ? "failed" : "failednoconnect"
-
-            if (this.onclose) {
-                this.onclose(shutdown)
-            }
+            this.dispatchClose(shutdown)
         }
+    }
+    private onIceConnectionStateChange() {
+        if (!this.wasConnected && this.peer.iceConnectionState == "failed") {
+            this.logger?.debug("ICE connection failed before connecting")
+            this.dispatchClose("failednoconnect")
+        }
+    }
+
+    // -- Fast fallback for UDP-blocked networks (only enabled in Auto mode when WS fallback is allowed)
+    private startFastFallbackCheck() {
+        if (this.iceFallbackStopped || this.iceFallbackTimer != null) {
+            return
+        }
+        this.iceFallbackTimer = globalObject().setTimeout(this.boundCheckFastFallback, FAST_FALLBACK_POLL_MS)
+    }
+    private stopFastFallbackTimer() {
+        this.iceFallbackStopped = true
+        if (this.iceFallbackTimer != null) {
+            globalObject().clearTimeout(this.iceFallbackTimer)
+            this.iceFallbackTimer = null
+        }
+    }
+    private boundCheckFastFallback = this.checkFastFallback.bind(this)
+    private async checkFastFallback() {
+        this.iceFallbackTimer = null
+        if (this.wasConnected || this.dispatchedClose || this.iceFallbackStopped || this.answerReceivedAtMs == null) {
+            return
+        }
+
+        let hasUdpProgress = false
+        let hasExternalLocalCandidate = false
+        try {
+            const stats = await this.peer.getStats()
+            for (const [_key, value] of stats) {
+                if (value.type == "candidate-pair") {
+                    if (
+                        (typeof value.responsesReceived == "number" && value.responsesReceived > 0) ||
+                        (typeof value.requestsReceived == "number" && value.requestsReceived > 0) ||
+                        value.state == "succeeded"
+                    ) {
+                        hasUdpProgress = true
+                        break
+                    }
+                } else if (value.type == "local-candidate") {
+                    if (value.candidateType == "srflx" || value.candidateType == "relay") {
+                        hasExternalLocalCandidate = true
+                    }
+                }
+            }
+        } catch {
+            // Peer may have closed concurrently.
+            return
+        }
+
+        if (this.wasConnected || this.dispatchedClose || this.iceFallbackStopped) {
+            return
+        }
+
+        if (hasUdpProgress) {
+            // Real UDP connectivity observed; keep the full 15s connect timeout.
+            this.logger?.debug("UDP candidate pair showed connectivity, disabling fast fallback")
+            this.stopFastFallbackTimer()
+            return
+        }
+
+        const elapsed = performance.now() - this.answerReceivedAtMs
+        const gatheringState = this.peer.iceGatheringState
+        if ((gatheringState == "complete" && !hasExternalLocalCandidate && elapsed >= FAST_FALLBACK_NO_SRFLX_MS) ||
+            elapsed >= FAST_FALLBACK_NO_RESPONSE_MS) {
+            this.logger?.debug(
+                `No UDP connectivity responses after ${Math.round(elapsed)}ms (iceGatheringState=${gatheringState}, hasExternalLocalCandidate=${hasExternalLocalCandidate}); falling back early`
+            )
+            this.dispatchClose("failednoconnect")
+            return
+        }
+
+        this.iceFallbackTimer = globalObject().setTimeout(this.boundCheckFastFallback, FAST_FALLBACK_POLL_MS)
     }
 
     // -- Trickle Ice
@@ -176,40 +286,47 @@ export class WebRTCTransport implements Transport {
         if (!event.candidate) {
             // Ice Gathering finished
             this.logger?.debug("ice gathering finished")
+            if (this.location && this.pendingIceCandidates.length > 0) {
+                void this.sendIceCandidates()
+            }
             return
         }
 
         const candidate = event.candidate.toJSON().candidate
         if (candidate) {
             this.pendingIceCandidates.push(candidate)
+            if (this.location && this.iceCandidateSendTimer == null) {
+                this.iceCandidateSendTimer = globalObject().setTimeout(this.boundSendIceCandidates, ICE_CANDIDATE_DEBOUNCE_MS)
+            }
         }
     }
 
     private boundSendIceCandidates = this.sendIceCandidates.bind(this)
     private async sendIceCandidates() {
-        this.iceCandidateSendTimer = null
         if (this.iceCandidateSendTimer != null) {
             globalObject().clearTimeout(this.iceCandidateSendTimer)
+            this.iceCandidateSendTimer = null
         }
 
-        for (const candidate of this.pendingIceCandidates) {
+        if (!this.location || this.pendingIceCandidates.length == 0) {
+            return
+        }
+
+        const batch = this.pendingIceCandidates.splice(0)
+        for (const candidate of batch) {
             this.logger?.debug(`sending ice candidate: ${candidate}`)
         }
 
-        if (this.location && this.pendingIceCandidates.length > 0) {
-            const trickleIceSdpFrag = this.pendingIceCandidates.map(x => `a=${x}`).join("\r\n")
+        const trickleIceSdpFrag = batch.map(x => `a=${x}`).join("\r\n")
 
+        try {
             await fetchApi(this.api, this.location, "PATCH", {
                 noUrlModify: true,
                 trickleIceSdpFrag,
                 response: "ignore",
             })
-
-            this.pendingIceCandidates = []
-        }
-
-        if (this.peer.iceGatheringState != "complete") {
-            this.iceCandidateSendTimer = globalObject().setTimeout(this.boundSendIceCandidates, 2000)
+        } catch (err) {
+            this.logger?.debug(`failed to send trickle ice candidates: ${err}`)
         }
     }
 
@@ -247,7 +364,7 @@ export class WebRTCTransport implements Transport {
     // Video
     private videoStream: MediaStreamTrack | null = null
 
-    async connectVideoPipeline(pipeline: Pipeline): Promise<Pipe> {
+    async connectVideoPipeline(pipeline: Pipeline, rendererOptions?: unknown): Promise<Pipe> {
         if (!this.videoStream || !this.connectData) {
             throw "the stream must be connected!"
         }
@@ -255,7 +372,7 @@ export class WebRTCTransport implements Transport {
         const inputType = pipelineInputType(pipeline)
 
         if (inputType == "videotrack") {
-            const trackPipeline = await buildPipeline(pipeline, this.logger) as TrackVideoRenderer
+            const trackPipeline = await buildPipeline(pipeline, this.logger, rendererOptions) as TrackVideoRenderer
 
             trackPipeline.setTrack(this.videoStream)
             return trackPipeline
@@ -317,12 +434,17 @@ export class WebRTCTransport implements Transport {
     }
 
     async close(): Promise<void> {
+        this.dispatchedClose = true
+        this.stopFastFallbackTimer()
+
         // Close the peer
         this.peer.close()
 
         // Delete the ice candidate send loop
-        globalObject().clearTimeout(this.iceCandidateSendTimer)
-        this.iceCandidateSendTimer = null
+        if (this.iceCandidateSendTimer != null) {
+            globalObject().clearTimeout(this.iceCandidateSendTimer)
+            this.iceCandidateSendTimer = null
+        }
 
         // Delete our current session on the server
         if (this.location) {
@@ -338,27 +460,81 @@ export class WebRTCTransport implements Transport {
         }
     }
 
-    private async findOutCodec(): Promise<keyof VideoFormats> {
-        let tries = 0
+    private mapCodecName(codecName: string): keyof VideoFormats | null {
+        const upper = codecName.toUpperCase()
+        if (upper == "H264") {
+            return "h264"
+        } else if (upper == "H265" || upper == "HEVC") {
+            return "h265"
+        } else if (upper == "AV1") {
+            return "av1Main8"
+        }
+        return null
+    }
 
-        while (true) {
+    private parseVideoCodecFromSdp(sdp: string): keyof VideoFormats | null {
+        const lines = sdp.split(/\r?\n/)
+        let inVideo = false
+        let payloadTypes: string[] = []
+        const rtpmap = new Map<string, string>()
+
+        for (const line of lines) {
+            if (line.startsWith("m=")) {
+                inVideo = line.startsWith("m=video ")
+                if (inVideo) {
+                    payloadTypes = line.trim().split(/\s+/).slice(3)
+                }
+                continue
+            }
+            if (!inVideo) {
+                continue
+            }
+            const match = line.match(/^a=rtpmap:(\d+)\s+([^/\s]+)\//i)
+            if (match) {
+                rtpmap.set(match[1], match[2])
+            }
+        }
+
+        const ignored = new Set(["rtx", "red", "ulpfec", "flexfec-03"])
+        for (const pt of payloadTypes) {
+            const name = rtpmap.get(pt)
+            if (!name || ignored.has(name.toLowerCase())) {
+                continue
+            }
+            const mapped = this.mapCodecName(name)
+            if (mapped) {
+                return mapped
+            }
+        }
+        return null
+    }
+
+    private async findOutCodec(): Promise<keyof VideoFormats> {
+        if (this.answerSdpRaw) {
+            const sdpCodec = this.parseVideoCodecFromSdp(this.answerSdpRaw)
+            if (sdpCodec) {
+                return sdpCodec
+            }
+        }
+
+        try {
             const stats = await this.peer.getStats()
             for (const [_key, value] of stats) {
-                // Video Stream
-                if ("type" in value && "kind" in value
-                    && value.type == "inbound-rtp" && value.kind == "video"
+                if ("type" in value && "mimeType" in value && typeof value.mimeType == "string"
+                    && value.type == "codec" && value.mimeType.startsWith("video/")
                 ) {
-
+                    const mapped = this.mapCodecName(value.mimeType.substring(6))
+                    if (mapped) {
+                        return mapped
+                    }
                 }
             }
-            tries += 1
-            if (tries > 10) {
-                this.logger?.debug(`failed to determine codec using stats after ${tries} tries, assuming h264`)
-                return "h264"
-            }
-
-            await wait(100)
+        } catch {
+            // Fall through to default h264.
         }
+
+        this.logger?.debug("failed to determine codec from SDP or stats, assuming h264")
+        return "h264"
     }
 
     private lastTotalDecodeTime = 0

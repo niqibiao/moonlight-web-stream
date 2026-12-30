@@ -93,7 +93,65 @@ function isFirefox(): boolean {
 }
 
 const WEBRTC_CONNECT_TIMEOUT_MS = 15000
-const FALLBACK_RECONNECT_DELAY_MS = 500
+const FALLBACK_MEMORY_KEY = "mlAutoTransportFallback"
+const FALLBACK_MEMORY_TTL_MS = 10 * 60 * 1000
+
+type FallbackMemory = {
+    origin: string
+    networkType: string
+    transport: "websocket"
+    expiresAt: number
+}
+
+function getNetworkType(): string {
+    const conn = (navigator as any).connection
+    return typeof conn?.type == "string" ? conn.type : ""
+}
+
+function readAutoFallbackMemory(): FallbackMemory | null {
+    try {
+        const raw = localStorage.getItem(FALLBACK_MEMORY_KEY)
+        if (!raw) {
+            return null
+        }
+        const parsed = JSON.parse(raw) as Partial<FallbackMemory>
+        if (
+            parsed.transport != "websocket" ||
+            parsed.origin != window.location.origin ||
+            parsed.networkType != getNetworkType() ||
+            typeof parsed.expiresAt != "number" ||
+            parsed.expiresAt <= Date.now()
+        ) {
+            localStorage.removeItem(FALLBACK_MEMORY_KEY)
+            return null
+        }
+        return parsed as FallbackMemory
+    } catch {
+        return null
+    }
+}
+
+function saveAutoFallbackMemory() {
+    try {
+        const entry: FallbackMemory = {
+            origin: window.location.origin,
+            networkType: getNetworkType(),
+            transport: "websocket",
+            expiresAt: Date.now() + FALLBACK_MEMORY_TTL_MS,
+        }
+        localStorage.setItem(FALLBACK_MEMORY_KEY, JSON.stringify(entry))
+    } catch {
+        // Ignore storage errors (private mode / quota).
+    }
+}
+
+function clearAutoFallbackMemory() {
+    try {
+        localStorage.removeItem(FALLBACK_MEMORY_KEY)
+    } catch {
+        // Ignore storage errors.
+    }
+}
 
 export class Stream implements Component {
     private logger: Logger = new Logger()
@@ -162,19 +220,41 @@ export class Stream implements Component {
         }
     }
 
+    private connectStartMs: number = 0
+
+    private elapsedTag(): string {
+        const elapsedSec = (performance.now() - this.connectStartMs) / 1000
+        return `[+${elapsedSec.toFixed(2)}s]`
+    }
+
     async startConnection() {
+        this.connectStartMs = performance.now()
         this.debugLog(`Permissions: ${JSON.stringify(this.permissions)}`)
 
         const desiredTransport = this.transportOverride ?? this.settings.dataTransport
-        this.debugLog(`Using transport: ${desiredTransport}`)
+        this.debugLog(`${this.elapsedTag()} Using transport: ${desiredTransport}`)
 
         let shutdownReason: TransportShutdown | null = null
         if (desiredTransport == "auto") {
-            shutdownReason = await this.tryWebRTCTransport()
+            const remembered = this.permissions.allow_transport_websockets
+                ? readAutoFallbackMemory()
+                : null
 
-            if (shutdownReason == "failednoconnect") {
-                this.debugLog("Failed to establish WebRTC connection. Falling back to Web Socket transport.", { type: "ifErrorDescription" })
+            if (remembered) {
+                this.debugLog(`${this.elapsedTag()} Recent WebRTC fallback remembered for this network; trying WebSocket first (select WebRTC in settings to force retry).`)
                 shutdownReason = await this.tryWebSocketTransport()
+                if (shutdownReason == "failednoconnect") {
+                    clearAutoFallbackMemory()
+                    this.debugLog(`${this.elapsedTag()} WebSocket failed before connecting; retrying WebRTC transport.`)
+                    shutdownReason = await this.tryWebRTCTransport()
+                }
+            } else {
+                shutdownReason = await this.tryWebRTCTransport()
+
+                if (shutdownReason == "failednoconnect") {
+                    this.debugLog(`${this.elapsedTag()} Failed to establish WebRTC connection. Falling back to Web Socket transport.`, { type: "ifErrorDescription" })
+                    shutdownReason = await this.tryWebSocketTransport(true)
+                }
             }
         } else if (desiredTransport == "webrtc") {
             shutdownReason = await this.tryWebRTCTransport()
@@ -205,10 +285,10 @@ export class Stream implements Component {
         this.stats.setTransport(this.transport)
     }
 
-    private async createTransportOptions(): Promise<TransportOptions | null> {
+    private async createTransportOptions(includeDataCodecs: boolean): Promise<TransportOptions | null> {
         const codecHint = getVideoCodecHint(this.settings)
 
-        const dataCodecs = await this.queryDataVideoCodecs()
+        const dataCodecs = includeDataCodecs ? await this.queryDataVideoCodecs() : emptyVideoCodecs()
 
         if (!hasAnyCodec(codecHint)) {
             this.debugLog("Couldn't find any supported video format. Change the codec option to H264 in the settings if you're unsure which codecs are supported.", { type: "fatalDescription" })
@@ -236,12 +316,16 @@ export class Stream implements Component {
             return "failednoconnect"
         }
 
-        this.debugLog("Trying WebRTC transport")
+        this.debugLog(`${this.elapsedTag()} Trying WebRTC transport`)
 
         // Get configuration
         const config = await apiWebRTCConfiguration(this.api)
 
-        this.debugLog("Received WebRTC Config, Creating Transport")
+        this.debugLog(`${this.elapsedTag()} Received WebRTC Config, Creating Transport`)
+
+        const enableFastFallback =
+            (this.transportOverride ?? this.settings.dataTransport) == "auto" &&
+            this.permissions.allow_transport_websockets
 
         // Create transport
         const transport = new WebRTCTransport(
@@ -249,7 +333,8 @@ export class Stream implements Component {
             {
                 iceServers: config.iceServers,
             },
-            this.logger
+            this.logger,
+            { enableFastFallback }
         )
         transport.controlStream.onreceive = this.boundReceivePacket
 
@@ -260,7 +345,8 @@ export class Stream implements Component {
             transport.onclose = resolve
         })
 
-        const options = await this.createTransportOptions()
+        // WebRTC SDP offers do not use data-transport codec probing.
+        const options = await this.createTransportOptions(false)
         if (!options) {
             return "failednoconnect"
         }
@@ -270,14 +356,14 @@ export class Stream implements Component {
             const offer = await transport.createOffer(options)
 
             // Send Request
-            this.debugLog("Sending Offer and waiting for Answer")
+            this.debugLog(`${this.elapsedTag()} Sending Offer and waiting for Answer`)
             const answer = await apiWebRTCOffer(this.api, offer)
-            this.debugLog("Got Response")
+            this.debugLog(`${this.elapsedTag()} Got WebRTC Answer`)
 
             // Apply answer
             await transport.setAnswer(answer)
         } catch (error) {
-            this.debugLog(`failed to connect using webrtc because ${error}`, { type: "ifErrorDescription" })
+            this.debugLog(`${this.elapsedTag()} failed to connect using webrtc because ${error}`, { type: "ifErrorDescription" })
 
             await transport.close()
             return "failednoconnect"
@@ -297,26 +383,28 @@ export class Stream implements Component {
             onTimeout,
         ])
         if (typeof connectData == "string") {
-            this.debugLog(`webrtc connection failed: ${connectData}`)
+            this.debugLog(`${this.elapsedTag()} webrtc connection failed: ${connectData}`)
             await transport.close()
             // connection failed
             return connectData
         }
+
+        clearAutoFallbackMemory()
 
         // -- Connection successful
         await this.onConnect(connectData)
 
         return await onClose
     }
-    private async tryWebSocketTransport(): Promise<TransportShutdown | null> {
+    private async tryWebSocketTransport(rememberOnSuccess: boolean = false): Promise<TransportShutdown | null> {
         if (!this.permissions.allow_transport_websockets) {
             this.debugLog("Not trying WebSocket transport becaues permissions disallow it")
             return null
         }
 
-        this.debugLog("Trying Web Socket transport")
+        this.debugLog(`${this.elapsedTag()} Trying Web Socket transport`)
 
-        const options = await this.createTransportOptions()
+        const options = await this.createTransportOptions(true)
         if (!options) {
             return null
         }
@@ -344,20 +432,24 @@ export class Stream implements Component {
         ])
 
         if (typeof connectData == "string") {
-            this.debugLog(`web socket connection failed: ${connectData}`)
+            this.debugLog(`${this.elapsedTag()} web socket connection failed: ${connectData}`)
             await transport.close()
             // connection failed
             return connectData
         }
 
+        if (rememberOnSuccess) {
+            saveAutoFallbackMemory()
+        }
+
         // -- Connection successful
-        this.onConnect(connectData)
+        await this.onConnect(connectData)
 
         return await onClose
     }
 
     private async onConnect(connectData: TransportConnectData) {
-        this.logger.debug("connected successfully, creating video and audio pipelines")
+        this.logger.debug(`${this.elapsedTag()} connected successfully, creating video and audio pipelines`)
 
         // Dispatch app event
         let event: InfoEvent = new CustomEvent("stream-info", {
@@ -488,10 +580,12 @@ export class Stream implements Component {
         }
         this.logger.debug(`Trying to build video pipeline ${pipelineToString(pipeline)}`)
 
-        this.videoRenderer = await this.transport.connectVideoPipeline(pipeline) as VideoRenderer
+        const rendererOptions = { drawOnSubmit: !this.settings.canvasVsync }
+        this.videoRenderer = await this.transport.connectVideoPipeline(pipeline, rendererOptions) as VideoRenderer
 
         this.videoRenderer.mount(this.divElement)
         await this.videoRenderer.setup(videoSetup)
+        this.transport.onVideoPipelineReady?.()
 
         return true
     }

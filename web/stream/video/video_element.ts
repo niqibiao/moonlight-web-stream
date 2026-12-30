@@ -108,6 +108,9 @@ export class VideoElementRenderer implements TrackVideoRenderer, VideoRenderer {
 
         this.stream.addTrack(track)
         this.oldTrack = track
+        if (this.videoElement.paused) {
+            this.videoElement.play().catch(() => { })
+        }
     }
 
     pollRequestIdr(): boolean {

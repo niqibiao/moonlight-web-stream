@@ -11,6 +11,8 @@ export class GameList extends FetchListComponent<App, Game> {
 
     private hostId: number
     private activeApp: number | null = null
+    private lastApps: App[] | null = null
+    private fetchPromise: Promise<void> | null = null
 
     constructor(api: Api, hostId: number, cache: App[] | null) {
         super({
@@ -24,6 +26,7 @@ export class GameList extends FetchListComponent<App, Game> {
 
         // Update cache
         if (cache != null) {
+            this.lastApps = cache
             this.updateCache(cache)
         } else {
             this.forceFetch()
@@ -33,15 +36,28 @@ export class GameList extends FetchListComponent<App, Game> {
     setActiveGame(appId: number | null) {
         this.activeApp = appId
 
-        this.forceFetch()
+        if (this.lastApps != null) {
+            this.updateCache(this.lastApps)
+        } else {
+            void this.forceFetch()
+        }
     }
 
     async forceFetch() {
-        const apps = await apiGetApps(this.api, {
-            host_id: this.hostId,
-        })
+        if (this.fetchPromise) {
+            return await this.fetchPromise
+        }
 
-        this.updateCache(apps)
+        const promise = apiGetApps(this.api, {
+            host_id: this.hostId,
+        }).then((apps) => {
+            this.lastApps = apps
+            this.updateCache(apps)
+        }).finally(() => {
+            this.fetchPromise = null
+        })
+        this.fetchPromise = promise
+        return await promise
     }
     private createCache(data: App): GameCache {
         const cache = data as GameCache

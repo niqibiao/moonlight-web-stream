@@ -83,6 +83,7 @@ export type Api = {
     bearer: string | null,
     // User cache
     user: DetailedUser | null,
+    userPromise?: Promise<DetailedUser> | null,
     role: DetailedRole | null,
 }
 
@@ -315,6 +316,8 @@ export async function apiLogin(api: Api, request: PostLoginRequest): Promise<boo
 }
 
 export async function apiLogout(api: Api): Promise<boolean> {
+    api.user = null
+    api.userPromise = null
     let response
     try {
         response = await fetchApi(api, "/logout", "post", { response: "ignore" })
@@ -350,14 +353,30 @@ export async function apiAuthenticate(api: Api, retryOnFail?: boolean): Promise<
 }
 
 export async function apiGetUser(api: Api, query?: GetUserQuery): Promise<DetailedUser> {
-    if (!query || (query.name == null && query.user_id == null)) {
+    const isCurrentUser = !query || (query.name == null && query.user_id == null)
+    if (isCurrentUser) {
         if (api.user) {
             return api.user
         }
+        if (api.userPromise) {
+            return await api.userPromise
+        }
+
+        const promise = fetchApi(api, "/user", GET, {
+            query: query ?? { name: null, user_id: null }
+        }).then((response) => {
+            const user = response as DetailedUser
+            api.user = user
+            return user
+        }).finally(() => {
+            api.userPromise = null
+        })
+        api.userPromise = promise
+        return await promise
     }
 
     const response = await fetchApi(api, "/user", GET, {
-        query: query ?? { name: null, user_id: null }
+        query
     })
 
     return response as DetailedUser
@@ -377,6 +396,10 @@ export async function apiPatchUser(api: Api, data: PatchUserRequest): Promise<vo
         json: data,
         response: "ignore"
     })
+    if (api.user && api.user.id === data.id) {
+        api.user = null
+        api.userPromise = null
+    }
 }
 export async function apiDeleteUser(api: Api, data: DeleteUserRequest): Promise<void> {
     await fetchApi(api, "/user", DELETE, {

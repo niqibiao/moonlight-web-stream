@@ -81,7 +81,8 @@ async function onMessage(message: ToWorkerMessage) {
         }
 
         const response: ToMainMessage = {
-            checkSupport: pipelineInfo
+            checkSupport: pipelineInfo,
+            requestId: message.requestId,
         }
         postMessage(response)
     } else if ("createPipeline" in message) {
