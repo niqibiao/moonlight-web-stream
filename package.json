@@ -22,13 +22,15 @@
     "url": "This is required for uniffi-bindgen-react-native"
   },
   "scripts": {
-    "dev": "npm run prebuild && webpack --watch --mode=development",
-    "build": "npm run prebuild && webpack --mode=production",
-    "prebuild": "npm run generate-bindings && npm run build-moonlight-common",
+    "dev": "npm run prebuild:dev && webpack --watch --mode=development",
+    "build": "npm run prebuild:prod && webpack --mode=production",
+    "prebuild:dev": "npm run generate-bindings && npm run build-moonlight-common",
+    "prebuild:prod": "npm run generate-bindings && npm run ubrn:checkout && npm run ubrn:build:release",
     "generate-bindings": "cargo test export_bindings",
     "build-moonlight-common": "npm run ubrn:checkout && npm run ubrn:build",
     "ubrn:checkout": "ubrn checkout",
-    "ubrn:build": "ubrn build web"
+    "ubrn:build": "ubrn build web",
+    "ubrn:build:release": "ubrn build web --release"
   },
   "license": "GPL-3.0-or-later",
   "private": "true",
