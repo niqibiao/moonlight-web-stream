@@ -2,7 +2,7 @@
 
 rust:
   repo: https://github.com/niqibiao/moonlight-common-rust.git
-  branch: 1d641350fa086e32b48cf427080b6a7ead1f7627
+  branch: 5d9b6b7acb4639b740f5551c940dddf377a918cb
   manifestPath: bindings/Cargo.toml
 
 web:

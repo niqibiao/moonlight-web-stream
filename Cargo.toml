@@ -29,7 +29,7 @@ actix-ws = "0.5.0"
 
 # Moonlight
 # Make sure to keep the ubrn.config.yaml repo the same as this
-moonlight-common = { git = "https://github.com/niqibiao/moonlight-common-rust.git", rev = "1d641350fa086e32b48cf427080b6a7ead1f7627", features = [
+moonlight-common = { git = "https://github.com/niqibiao/moonlight-common-rust.git", rev = "5d9b6b7acb4639b740f5551c940dddf377a918cb", features = [
     "tokio",
     "crypto-rustcrypto-rustls",
     "webrtc",
