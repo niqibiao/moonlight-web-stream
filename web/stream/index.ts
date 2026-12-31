@@ -177,6 +177,7 @@ export class Stream implements Component {
     private videoRenderer: VideoRenderer | null = null
     private audioPlayer: AudioPlayer | null = null
     private microphoneListener: Pipe | null = null
+    private hasUserInteracted = false
 
     private input: StreamInput
     private stats: StreamStats
@@ -590,6 +591,9 @@ export class Stream implements Component {
 
         this.videoRenderer.mount(this.divElement)
         await this.videoRenderer.setup(videoSetup)
+        if (this.hasUserInteracted) {
+            this.videoRenderer.onUserInteraction()
+        }
         this.transport.onVideoPipelineReady?.()
 
         return true
@@ -617,6 +621,9 @@ export class Stream implements Component {
 
         this.audioPlayer.mount(this.divElement)
         await this.audioPlayer.setup(audioSetup)
+        if (this.hasUserInteracted) {
+            this.audioPlayer.onUserInteraction()
+        }
 
         return true
     }
@@ -641,6 +648,21 @@ export class Stream implements Component {
         }
 
         this.microphoneListener = await this.transport.connectMicrophonePipeline(pipeline)
+        if (this.hasUserInteracted && this.microphoneListener && "onUserInteraction" in this.microphoneListener && typeof this.microphoneListener.onUserInteraction == "function") {
+            this.microphoneListener.onUserInteraction()
+        }
+    }
+
+    onUserInteraction(): void {
+        this.hasUserInteracted = true
+
+        this.videoRenderer?.onUserInteraction()
+        this.audioPlayer?.onUserInteraction()
+
+        const micListener = this.microphoneListener
+        if (micListener && "onUserInteraction" in micListener && typeof micListener.onUserInteraction == "function") {
+            micListener.onUserInteraction()
+        }
     }
 
     mount(parent: HTMLElement): void {

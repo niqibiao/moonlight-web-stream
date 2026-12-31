@@ -78,21 +78,19 @@ export class AudioDecoderPipe implements DataAudioPlayer {
         })
     }
 
-    private isFirstPacket = true
-
     decodeAndPlay(unit: AudioDecodeUnit): void {
-        if (this.errored) {
-            console.debug("Cannot submit audio decode unit because the stream errored")
+        if (this.errored || this.decoder.state != "configured") {
+            console.debug("Cannot submit audio decode unit because the decoder is not ready")
             return
         }
 
+        // Every Opus packet is independently decodable (key frame).
         const chunk = new EncodedAudioChunk({
-            type: this.isFirstPacket ? "key" : "delta",
+            type: "key",
             data: unit.data,
             timestamp: unit.timestampMicroseconds,
             duration: unit.durationMicroseconds,
         })
-        this.isFirstPacket = false
 
         this.decoder.decode(chunk)
     }

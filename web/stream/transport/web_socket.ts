@@ -95,7 +95,7 @@ export class WebSocketTransport implements Transport {
                     audioSetup: {
                         channels: response.audio_channel_count,
                         sampleRate: response.audio_sample_rate,
-                        streams: response.audio_coupled_streams,
+                        streams: response.audio_streams,
                         coupledStreams: response.audio_coupled_streams,
                         samplesPerFrame: response.audio_samples_per_frame,
                         mapping: response.audio_mapping

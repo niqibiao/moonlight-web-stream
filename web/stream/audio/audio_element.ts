@@ -18,7 +18,8 @@ export class AudioElementPlayer implements TrackAudioPlayer {
 
     private audioElement = document.createElement("audio")
     private oldTrack: MediaStreamTrack | null = null
-    private stream = new MediaStream()
+    private stream: MediaStream | null = null
+    private hasUserInteracted = false
 
     constructor() {
         this.implementationName = "audio_element"
@@ -28,9 +29,17 @@ export class AudioElementPlayer implements TrackAudioPlayer {
         this.audioElement.controls = false
         this.audioElement.autoplay = true
         this.audioElement.muted = true
-        this.audioElement.srcObject = this.stream
 
         addPipePassthrough(this)
+    }
+
+    private tryPlay(): void {
+        if (!this.stream || !this.oldTrack) {
+            return
+        }
+        if (this.audioElement.paused || this.audioElement.readyState === 0) {
+            void this.audioElement.play().catch(() => { })
+        }
     }
 
     setup(_setup: AudioPlayerSetup) {
@@ -38,28 +47,37 @@ export class AudioElementPlayer implements TrackAudioPlayer {
     }
     cleanup(): void {
         if (this.oldTrack) {
-            this.stream.removeTrack(this.oldTrack)
+            this.stream?.removeTrack(this.oldTrack)
             this.oldTrack = null
         }
+        this.stream = null
         this.audioElement.srcObject = null
     }
 
     setTrack(track: MediaStreamTrack): void {
         if (this.oldTrack) {
-            this.stream.removeTrack(this.oldTrack)
+            this.stream?.removeTrack(this.oldTrack)
             this.oldTrack = null
         }
 
-        this.stream.addTrack(track)
+        // Assign srcObject only once a live track exists; Chromium leaves an
+        // element bound to an initially empty MediaStream stuck at readyState 0.
         this.oldTrack = track
+        this.stream = new MediaStream([track])
+        this.audioElement.srcObject = this.stream
+        this.audioElement.muted = !this.hasUserInteracted
+        this.tryPlay()
     }
 
     onUserInteraction(): void {
+        this.hasUserInteracted = true
         this.audioElement.muted = false
+        this.tryPlay()
     }
 
     mount(parent: HTMLElement): void {
         parent.appendChild(this.audioElement)
+        this.tryPlay()
     }
     unmount(parent: HTMLElement): void {
         parent.removeChild(this.audioElement)

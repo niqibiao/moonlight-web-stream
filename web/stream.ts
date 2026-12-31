@@ -256,6 +256,11 @@ class ViewerApp implements Component {
         this.addListeners(document)
         this.addListeners(document.getElementById("input") as HTMLDivElement)
 
+        // Capture-phase listeners ensure clicks on overlays/modals/sidebar or any
+        // key press still unlock audio even when stopPropagationOn intercepts bubbling.
+        window.addEventListener("pointerdown", () => this.stream.onUserInteraction(), { capture: true, passive: true })
+        window.addEventListener("keydown", () => this.stream.onUserInteraction(), { capture: true, passive: true })
+
         window.addEventListener("blur", () => {
             this.stream.getInput().raiseAllKeys()
         })
@@ -365,14 +370,7 @@ class ViewerApp implements Component {
 
     onUserInteraction() {
         this.focusInput()
-
-        this.stream.getVideoRenderer()?.onUserInteraction()
-        this.stream.getAudioPlayer()?.onUserInteraction()
-
-        const micListener = this.stream.getMicrophoneListener()
-        if (micListener && "onUserInteraction" in micListener && typeof micListener.onUserInteraction == "function") {
-            micListener.onUserInteraction()
-        }
+        this.stream.onUserInteraction()
     }
 
     // -- Auto Fullscreen
@@ -485,6 +483,8 @@ class ViewerApp implements Component {
 
     // Mouse
     onMouseButtonDown(event: MouseEvent) {
+        this.stream.onUserInteraction()
+
         if (this.consumeAutoFullscreenInteraction()) {
             this.pendingAutoFullscreenMouseGesture = true
             event.preventDefault()
@@ -540,6 +540,8 @@ class ViewerApp implements Component {
 
     // Touch
     onTouchStart(event: TouchEvent) {
+        this.stream.onUserInteraction()
+
         if (this.beginAutoFullscreenTouchGesture()) {
             event.preventDefault()
             event.stopPropagation()
