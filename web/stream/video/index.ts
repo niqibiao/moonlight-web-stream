@@ -23,6 +23,8 @@ export interface VideoRenderer extends Component, Pipe {
     onUserInteraction(): void
     /// Don't work inside a worker
     getStreamRect(): DOMRect
+    /// Optional: Clear any cached stream bounding rect after layout changes
+    invalidateStreamRect?(): void
 
     /// Don't work inside a worker
     mount(parent: HTMLElement): void

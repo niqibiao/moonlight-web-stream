@@ -152,7 +152,12 @@ export class StreamInput {
 
         if (isDown) {
             if (this.pressedKeys.has(key)) {
-                return
+                if (event.repeat) {
+                    return
+                }
+                // Recover from a missed keyup (e.g., OS shortcut or focus switch)
+                // instead of dropping subsequent presses of this key.
+                this.sendKey(false, key, convertToModifiers(event))
             }
 
             this.pressedKeys.add(key)
@@ -165,15 +170,6 @@ export class StreamInput {
         }
 
         const modifiers = convertToModifiers(event)
-
-        if ("debug" in console) {
-            console.debug(
-                isDown ? "DOWN" : "UP",
-                event.code,
-                convertToKey(event),
-                convertToModifiers(event)
-            )
-        }
         this.sendKey(isDown, key, modifiers)
     }
 
@@ -229,7 +225,10 @@ export class StreamInput {
             return
         }
 
-        if (this.config.mouseMode == "relative" || this.config.mouseMode == "follow") {
+        if (this.config.mouseMode == "relative") {
+            this.sendMouseButton(true, button)
+        } else if (this.config.mouseMode == "follow") {
+            this.sendMousePositionClientCoordinates(event.clientX, event.clientY, rect)
             this.sendMouseButton(true, button)
         } else if (this.config.mouseMode == "localCursor") {
             this.initializeLocalCursor(rect, event.clientX, event.clientY)
@@ -239,15 +238,16 @@ export class StreamInput {
             this.sendMousePositionClientCoordinates(event.clientX, event.clientY, rect, button)
         }
     }
-    onMouseUp(event: MouseEvent) {
+    onMouseUp(event: MouseEvent, rect?: DOMRect) {
         const button = convertToButton(event)
         if (button == null) {
             return
         }
 
-        if (this.config.mouseMode == "relative" || this.config.mouseMode == "follow" || this.config.mouseMode == "localCursor") {
-            this.sendMouseButton(false, button)
-        } else if (this.config.mouseMode == "pointAndDrag") {
+        if (this.config.mouseMode == "follow" && rect) {
+            this.sendMousePositionClientCoordinates(event.clientX, event.clientY, rect, undefined, true)
+        }
+        if (this.config.mouseMode == "relative" || this.config.mouseMode == "follow" || this.config.mouseMode == "localCursor" || this.config.mouseMode == "pointAndDrag") {
             this.sendMouseButton(false, button)
         }
     }
@@ -255,7 +255,7 @@ export class StreamInput {
         if (this.config.mouseMode == "relative") {
             this.sendMouseMoveClientCoordinates(event.movementX, event.movementY, rect)
         } else if (this.config.mouseMode == "follow") {
-            this.sendMousePositionClientCoordinates(event.clientX, event.clientY, rect)
+            this.sendMousePositionClientCoordinates(event.clientX, event.clientY, rect, undefined, true)
         } else if (this.config.mouseMode == "localCursor") {
             this.initializeLocalCursor(rect, event.clientX, event.clientY)
             this.moveLocalCursorClientCoordinates(event.movementX, event.movementY, rect)
@@ -290,11 +290,11 @@ export class StreamInput {
             referenceHeight,
         }))
     }
-    sendMousePositionClientCoordinates(clientX: number, clientY: number, rect: DOMRect, mouseButton?: number) {
-        const position = this.calcNormalizedPosition(clientX, clientY, rect)
+    sendMousePositionClientCoordinates(clientX: number, clientY: number, rect: DOMRect, mouseButton?: number, clamp: boolean = false) {
+        const position = this.calcNormalizedPosition(clientX, clientY, rect, clamp)
         if (position) {
             const [x, y] = position
-            this.sendMousePosition(x * 4096.0, y * 4096.0, 4096.0, 4096.0)
+            this.sendMousePosition(Math.round(x * 4096.0), Math.round(y * 4096.0), 4096.0, 4096.0)
 
             if (mouseButton != undefined) {
                 this.sendMouseButton(true, mouseButton)
@@ -880,9 +880,20 @@ export class StreamInput {
         this.resetScrollRemainder()
     }
 
-    private calcNormalizedPosition(clientX: number, clientY: number, rect: DOMRect): [number, number] | null {
+    private calcNormalizedPosition(clientX: number, clientY: number, rect: DOMRect, clamp: boolean = false): [number, number] | null {
+        if (rect.width <= 0 || rect.height <= 0) {
+            return null
+        }
+
         const x = (clientX - rect.left) / rect.width
         const y = (clientY - rect.top) / rect.height
+
+        if (clamp) {
+            return [
+                Math.min(Math.max(x, 0), 1.0),
+                Math.min(Math.max(y, 0), 1.0),
+            ]
+        }
 
         if (x < 0 || x > 1.0 || y < 0 || y > 1.0) {
             // invalid touch

@@ -1,9 +1,11 @@
 use std::{
-    pin::pin,
+    future::poll_fn,
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -19,8 +21,9 @@ use crate::api::{
     },
 };
 use actix_web::{Error, HttpRequest, HttpResponse, get, rt::spawn, web::Payload};
-use actix_ws::{Message, MessageStream};
+use actix_ws::{Message, MessageStream, ProtocolError};
 use bytes::Bytes;
+use futures::Stream;
 use moonlight_common::{
     proto::stream::{
         audio::stream::AudioStreamEvent, control::stream::ControlStreamEvent,
@@ -65,6 +68,8 @@ const REBASE_AFTER: Duration = Duration::from_millis(350);
 const RESUME_GRACE: Duration = Duration::from_millis(1000);
 /// Bounded capacity for queued video frames so stale backlog cannot pile up unboundedly.
 const VIDEO_SEND_QUEUE_CAPACITY: usize = 4;
+/// Maximum number of queued incoming WebSocket messages drained per loop wakeup.
+const MAX_WS_INCOMING_BURST: usize = 32;
 
 mod delay_controller;
 
@@ -431,6 +436,23 @@ async fn ws_loop(
         delay_controller.update(Instant::now());
 
         select! {
+            biased;
+            // Prioritize incoming client control/input frames so outbound media cannot starve input.
+            result = ws_receiver.recv(), if !ws_stopped => {
+                ws_stopped = drain_ws_burst(result, &mut ws_receiver, MAX_WS_INCOMING_BURST, |msg| {
+                    handle_ws_incoming_message(
+                        msg,
+                        ws_sender,
+                        &mut stream,
+                        &control_config,
+                        &mut delay_controller,
+                        dropping_video_since,
+                        &mut pongs_since_drop,
+                        &mut last_idr_request,
+                    )
+                })
+                .await;
+            }
             // drive the moonlight stream forward
             result = stream.drive() => {
                 let event = result?;
@@ -643,83 +665,132 @@ async fn ws_loop(
                     })
                 );
             }
-            // Handle incoming ws requests
-            result = ws_receiver.recv(), if !ws_stopped => {
-                let Some(Ok(message)) = result else {
-                    ws_stopped = true;
-                    let _ = stream.disconnect();
-                    continue;
-                };
-
-                match message {
-                    Message::Binary(message) => {
-                        if message.is_empty() {
-                            continue;
-                        }
-
-                        if message[0] == WebSocketChannel::CONTROL {
-                            let Some(packet) = ControlPacket::deserialize(
-                                PacketDirection::ServerBound,
-                                &control_config,
-                                &message[1..],
-                            ) else {
-                                warn!(message = ?message, "received unknown control packet");
-                                continue;
-                            };
-
-                            if let Err(err) = stream.send_raw(packet) {
-                                warn!(error = %err, "failed to send control packet");
-                            }
-                        }
-                    }
-                    Message::Text(text) => {
-                        let message = match serde_json::from_str::<WebSocketServerboundMessage>(&text) {
-                            Ok(value) => value,
-                            Err(err) => {
-                                warn!(error = %err, "failed to deserialize serverbound web socket message");
-                                continue;
-                            }
-                        };
-
-                        if let WebSocketServerboundMessage::Stats(StreamStatsServerboundMessage::Ping(id)) =
-                            message
-                        {
-                            send_ws_message(ws_sender, WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::Pong(id)));
-                        }
-                    }
-                    Message::Pong(bytes) => {
-                        let now = Instant::now();
-                        delay_controller.on_pong_receive(&bytes, now);
-                        delay_controller.update(now);
-
-                        if dropping_video_since.is_some() {
-                            pongs_since_drop = pongs_since_drop.saturating_add(1);
-                            if delay_controller.queue_delay(now) <= RESUME_DELAY
-                                && now.duration_since(last_idr_request) >= IDR_REQUEST_INTERVAL
-                            {
-                                last_idr_request = now;
-                                if let Err(err) = stream.send_raw(ControlPacket::RequestIdr) {
-                                    warn!(error = %err, "failed to request idr");
-                                }
-                            }
-                        }
-                    }
-                    Message::Close(_) => {
-                        // The client closed the web socket. Stop the host stream,
-                        // but keep driving it so the host gets a graceful
-                        // disconnect, and stop relaying video and audio to the
-                        // closed connection.
-                        info!("client closed the web socket, stopping the host stream");
-                        ws_stopped = true;
-                        let _ = stream.disconnect();
-                    }
-                    _ => {}
-                }
-            }
         }
     }
 
     Ok(())
+}
+
+async fn try_recv_ws_message<S>(ws_receiver: &mut S) -> Option<Option<S::Item>>
+where
+    S: Stream + Unpin,
+{
+    poll_fn(|cx| match Pin::new(&mut *ws_receiver).poll_next(cx) {
+        Poll::Ready(item) => Poll::Ready(Some(item)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+}
+
+async fn drain_ws_burst<S>(
+    first: Option<S::Item>,
+    ws_receiver: &mut S,
+    max_burst: usize,
+    mut handle: impl FnMut(Option<S::Item>) -> bool,
+) -> bool
+where
+    S: Stream + Unpin,
+{
+    if handle(first) {
+        return true;
+    }
+
+    for _ in 1..max_burst {
+        let Some(next) = try_recv_ws_message(ws_receiver).await else {
+            break;
+        };
+        if handle(next) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn handle_ws_incoming_message(
+    message: Option<Result<Message, ProtocolError>>,
+    ws_sender: &mut WsSender,
+    stream: &mut MoonlightStream,
+    control_config: &ControlPacketConfig,
+    delay_controller: &mut DelayController,
+    dropping_video_since: Option<Instant>,
+    pongs_since_drop: &mut u32,
+    last_idr_request: &mut Instant,
+) -> bool {
+    let Some(Ok(message)) = message else {
+        let _ = stream.disconnect();
+        return true;
+    };
+
+    match message {
+        Message::Binary(message) => {
+            if message.is_empty() {
+                return false;
+            }
+
+            if message[0] == WebSocketChannel::CONTROL {
+                let Some(packet) = ControlPacket::deserialize(
+                    PacketDirection::ServerBound,
+                    control_config,
+                    &message[1..],
+                ) else {
+                    warn!(message = ?message, "received unknown control packet");
+                    return false;
+                };
+
+                if let Err(err) = stream.send_raw(packet) {
+                    warn!(error = %err, "failed to send control packet");
+                }
+            }
+        }
+        Message::Text(text) => {
+            let message = match serde_json::from_str::<WebSocketServerboundMessage>(&text) {
+                Ok(value) => value,
+                Err(err) => {
+                    warn!(error = %err, "failed to deserialize serverbound web socket message");
+                    return false;
+                }
+            };
+
+            if let WebSocketServerboundMessage::Stats(StreamStatsServerboundMessage::Ping(id)) =
+                message
+            {
+                send_ws_message(
+                    ws_sender,
+                    WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::Pong(id)),
+                );
+            }
+        }
+        Message::Pong(bytes) => {
+            let now = Instant::now();
+            delay_controller.on_pong_receive(&bytes, now);
+            delay_controller.update(now);
+
+            if dropping_video_since.is_some() {
+                *pongs_since_drop = pongs_since_drop.saturating_add(1);
+                if delay_controller.queue_delay(now) <= RESUME_DELAY
+                    && now.duration_since(*last_idr_request) >= IDR_REQUEST_INTERVAL
+                {
+                    *last_idr_request = now;
+                    if let Err(err) = stream.send_raw(ControlPacket::RequestIdr) {
+                        warn!(error = %err, "failed to request idr");
+                    }
+                }
+            }
+        }
+        Message::Close(_) => {
+            // The client closed the web socket. Stop the host stream,
+            // but keep driving it so the host gets a graceful
+            // disconnect, and stop relaying video and audio to the
+            // closed connection.
+            info!("client closed the web socket, stopping the host stream");
+            let _ = stream.disconnect();
+            return true;
+        }
+        _ => {}
+    }
+
+    false
 }
 
 fn send_ws_message(sender: &mut WsSender, message: WebSocketClientboundMessage) -> bool {
@@ -886,5 +957,58 @@ mod tests {
             sender.try_send_video(0, Bytes::from_static(b"overflow")),
             Err(TrySendError::Full(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn drain_ws_burst_caps_batch_and_stops_on_disconnect() {
+        struct QueueStream {
+            items: std::collections::VecDeque<u32>,
+        }
+
+        impl Stream for QueueStream {
+            type Item = u32;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                match self.items.pop_front() {
+                    Some(v) => Poll::Ready(Some(v)),
+                    None => Poll::Pending,
+                }
+            }
+        }
+
+        let mut stream = QueueStream {
+            items: (1..=40).collect(),
+        };
+        let mut seen = Vec::new();
+        let stopped = drain_ws_burst(Some(0), &mut stream, MAX_WS_INCOMING_BURST, |v| {
+            let Some(v) = v else {
+                return true;
+            };
+            seen.push(v);
+            false
+        })
+        .await;
+        assert!(!stopped);
+        assert_eq!(seen.len(), MAX_WS_INCOMING_BURST);
+        assert_eq!(seen.first(), Some(&0));
+        assert_eq!(seen.last(), Some(&31));
+        assert_eq!(stream.items.len(), 9);
+
+        // Stop immediately when handler signals disconnect.
+        let mut seen_stop = Vec::new();
+        let stopped = drain_ws_burst(Some(100), &mut stream, MAX_WS_INCOMING_BURST, |v| {
+            let Some(v) = v else {
+                return true;
+            };
+            seen_stop.push(v);
+            v == 33
+        })
+        .await;
+        assert!(stopped);
+        assert_eq!(seen_stop, vec![100, 32, 33]);
+        assert_eq!(stream.items.front(), Some(&34));
     }
 }

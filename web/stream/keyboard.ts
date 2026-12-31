@@ -1,5 +1,5 @@
 import { StreamKeys } from "../api_bindings"
-import { KeyModifiers } from "../uniffi/moonlight_common_bindings";
+import type { KeyModifiers } from "../uniffi/moonlight_common_bindings";
 
 export function emptyKeyModifiers(): KeyModifiers {
     return {
@@ -610,6 +610,16 @@ export function convertToKey(event: KeyboardEvent): number | null {
     let key = VK_MAPPINGS[event.code] ?? null
     if (key == null) {
         key = VK_MAPPINGS[event.key] ?? null
+    }
+    if (key == null && event.key.length === 1) {
+        const upperCode = event.key.toUpperCase().charCodeAt(0)
+        if (upperCode >= 65 && upperCode <= 90) {
+            key = StreamKeys.VK_KEY_A + (upperCode - 65)
+        } else if (upperCode >= 48 && upperCode <= 57) {
+            key = StreamKeys.VK_KEY_0 + (upperCode - 48)
+        } else if (event.key === " ") {
+            key = StreamKeys.VK_SPACE
+        }
     }
     return key
 }

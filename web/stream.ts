@@ -364,7 +364,9 @@ class ViewerApp implements Component {
     private focusInput() {
         if (this.stream.getInput().getCurrentPredictedTouchAction() != "screenKeyboard" && !this.screenKeyboard.isVisible()) {
             const inputElement = document.getElementById("input") as HTMLDivElement
-            inputElement.focus()
+            if (document.activeElement !== inputElement) {
+                inputElement.focus({ preventScroll: true })
+            }
         }
     }
 
@@ -432,7 +434,6 @@ class ViewerApp implements Component {
     onKeyDown(event: KeyboardEvent) {
         this.onUserInteraction()
 
-        console.debug(event)
         if (event.shiftKey && event.ctrlKey && event.code == "KeyV") {
             // We are likely pasting -> don't send keys
         } else if (event.code == "F11") {
@@ -510,7 +511,7 @@ class ViewerApp implements Component {
         this.onUserInteraction()
 
         event.preventDefault()
-        this.stream.getInput().onMouseUp(event)
+        this.stream.getInput().onMouseUp(event, this.getStreamRect())
 
         event.stopPropagation()
     }
@@ -888,6 +889,7 @@ class ViewerApp implements Component {
             "--stream-video-height",
             `${height}px`,
         )
+        this.stream.getVideoRenderer()?.invalidateStreamRect?.()
     }
 
     getScreenKeyboard(): ScreenKeyboard {

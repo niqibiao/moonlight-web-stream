@@ -27,6 +27,12 @@ export class BaseCanvasVideoRenderer implements CanvasRenderer {
     private hdrEnabled: boolean = false
     private videoSize: [number, number] | null = null
     private options: CanvasVideoRendererOptions | null = null
+    private cachedStreamRect: DOMRect | null = null
+    private resizeObserver: ResizeObserver | null = null
+    private rectListenersAttached = false
+    private boundInvalidateStreamRect = () => {
+        this.invalidateStreamRect()
+    }
 
     readonly implementationName: string
 
@@ -35,13 +41,56 @@ export class BaseCanvasVideoRenderer implements CanvasRenderer {
         this.options = options ?? null
     }
 
+    private attachRectListeners() {
+        if (this.rectListenersAttached || !(this.canvas instanceof HTMLCanvasElement)) {
+            return
+        }
+        const global = globalObject()
+        if ("ResizeObserver" in global) {
+            const observer = new global.ResizeObserver(this.boundInvalidateStreamRect)
+            observer.observe(this.canvas)
+            this.resizeObserver = observer
+        }
+        if ("addEventListener" in global) {
+            global.addEventListener("resize", this.boundInvalidateStreamRect)
+        }
+        if ("document" in global) {
+            global.document.addEventListener("fullscreenchange", this.boundInvalidateStreamRect)
+        }
+        this.rectListenersAttached = true
+    }
+
+    private detachRectListeners() {
+        if (this.resizeObserver) {
+            this.resizeObserver.disconnect()
+            this.resizeObserver = null
+        }
+        if (this.rectListenersAttached) {
+            const global = globalObject()
+            if ("removeEventListener" in global) {
+                global.removeEventListener("resize", this.boundInvalidateStreamRect)
+            }
+            if ("document" in global) {
+                global.document.removeEventListener("fullscreenchange", this.boundInvalidateStreamRect)
+            }
+            this.rectListenersAttached = false
+        }
+    }
+
+    invalidateStreamRect(): void {
+        this.cachedStreamRect = null
+    }
+
     setCanvas(canvas: HTMLCanvasElement | OffscreenCanvas, isTransferred?: boolean) {
+        this.detachRectListeners()
+        this.invalidateStreamRect()
         this.isTransferred = isTransferred ?? false
         this.canvas = canvas
 
         if (this.div && canvas instanceof HTMLCanvasElement) {
             this.div.appendChild(canvas)
         }
+        this.attachRectListeners()
     }
 
     setHdrMode(enabled: boolean): void {
@@ -125,6 +174,7 @@ export class BaseCanvasVideoRenderer implements CanvasRenderer {
             this.canvas.width = width
             this.canvas.height = height
         }
+        this.invalidateStreamRect()
     }
 
     commitFrame(): void {
@@ -140,7 +190,10 @@ export class BaseCanvasVideoRenderer implements CanvasRenderer {
         this.setCanvasSize(setup.width, setup.height)
     }
 
-    cleanup(): void { }
+    cleanup(): void {
+        this.detachRectListeners()
+        this.invalidateStreamRect()
+    }
 
     pollRequestIdr(): boolean {
         return false
@@ -156,12 +209,16 @@ export class BaseCanvasVideoRenderer implements CanvasRenderer {
         }
 
         parent.appendChild(this.div)
+        this.attachRectListeners()
+        this.invalidateStreamRect()
     }
     unmount(parent: HTMLElement): void {
         if (!this.div) {
             throw "Cannot unmount div inside a worker!"
         }
 
+        this.detachRectListeners()
+        this.invalidateStreamRect()
         parent.removeChild(this.div)
     }
 
@@ -172,13 +229,17 @@ export class BaseCanvasVideoRenderer implements CanvasRenderer {
         if (!(this.canvas instanceof HTMLCanvasElement)) {
             throw "Cannot get client bounding rect of OffscreenCanvas!"
         }
+        if (this.cachedStreamRect) {
+            return this.cachedStreamRect
+        }
 
         const boundingRect = this.canvas.getBoundingClientRect()
         if (boundingRect.width <= 0 || boundingRect.height <= 0) {
             return new DOMRect()
         }
 
-        return getStreamRectCorrected(boundingRect, this.videoSize)
+        this.cachedStreamRect = getStreamRectCorrected(boundingRect, this.videoSize)
+        return this.cachedStreamRect
     }
 
     getBase(): Pipe | null {

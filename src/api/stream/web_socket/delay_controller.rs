@@ -25,6 +25,7 @@ pub enum DelayState {
     Severe,
 }
 
+/// Cached baseline round trip so hot-path checks avoid cloning and sorting the rolling window.
 #[derive(Debug, Default)]
 pub struct DelayController {
     current_ping: u64,
@@ -32,6 +33,8 @@ pub struct DelayController {
     pings: HashMap<u64, Instant>,
     /// recent rtts
     rtts: VecDeque<(Instant, Duration)>,
+    /// cached 10th percentile (or min for <5 samples) of `rtts`
+    cached_base_rtt: Option<Duration>,
     /// when queue delay first stayed at or above CONGESTED_THRESHOLD
     congested_since: Option<Instant>,
 }
@@ -74,6 +77,7 @@ impl DelayController {
         trace!(%id, send = ?ping_send, elapsed = ?elapsed, "received ping");
 
         self.rtts.push_back((time, elapsed));
+        self.recompute_base_rtt();
     }
 
     pub fn update(&mut self, now: Instant) {
@@ -90,11 +94,16 @@ impl DelayController {
         });
 
         // Keep only latency samples within the rolling window.
+        let mut popped = false;
         while self.rtts.front().is_some_and(|&(received, _)| {
             now.checked_duration_since(received)
                 .is_some_and(|age| age > LATENCY_WINDOW)
         }) {
             self.rtts.pop_front();
+            popped = true;
+        }
+        if popped {
+            self.recompute_base_rtt();
         }
 
         if self.queue_delay(now) >= CONGESTED_THRESHOLD {
@@ -167,15 +176,19 @@ impl DelayController {
     /// Baseline round trip in the window. Uses the minimum for small sample counts and
     /// the 10th percentile once 5+ samples exist so a single low outlier cannot poison the baseline.
     pub fn base_rtt(&self) -> Option<Duration> {
-        if self.rtts.is_empty() {
-            return None;
-        }
-        if self.rtts.len() < 5 {
-            return self.rtts.iter().map(|(_, rtt)| *rtt).min();
-        }
-        let mut samples: Vec<Duration> = self.rtts.iter().map(|(_, rtt)| *rtt).collect();
-        samples.sort_unstable();
-        Some(samples[samples.len() / 10])
+        self.cached_base_rtt
+    }
+
+    fn recompute_base_rtt(&mut self) {
+        self.cached_base_rtt = if self.rtts.is_empty() {
+            None
+        } else if self.rtts.len() < 5 {
+            self.rtts.iter().map(|(_, rtt)| *rtt).min()
+        } else {
+            let mut samples: Vec<Duration> = self.rtts.iter().map(|(_, rtt)| *rtt).collect();
+            samples.sort_unstable();
+            Some(samples[samples.len() / 10])
+        };
     }
 
     /// Takes the latest round trip as the new base round trip. Used when the round trip stays high
@@ -183,6 +196,7 @@ impl DelayController {
     pub fn rebase(&mut self) {
         let len = self.rtts.len();
         self.rtts.drain(..len.saturating_sub(1));
+        self.recompute_base_rtt();
         self.reset_congestion();
     }
 }
@@ -386,5 +400,19 @@ mod tests {
         ));
         assert!(controller.is_stalled(now + Duration::from_millis(600)));
         assert!(!controller.is_stalled(now + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn cached_base_rtt_updates_when_old_samples_expire() {
+        let mut controller = DelayController::default();
+        let start = Instant::now();
+
+        let _ = sample(&mut controller, start, 20);
+        assert_eq!(controller.base_rtt(), Some(Duration::from_millis(20)));
+
+        let later = start + LATENCY_WINDOW + Duration::from_millis(100);
+        let after = sample(&mut controller, later, 80);
+        assert_eq!(controller.base_rtt(), Some(Duration::from_millis(80)));
+        assert_eq!(controller.queue_delay(after), Duration::ZERO);
     }
 }

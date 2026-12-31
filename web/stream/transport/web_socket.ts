@@ -9,7 +9,7 @@ import { StatValue } from "../stats"
 import { createSupportedVideoFormatsBits, getSelectedVideoCodec } from "../video"
 import { generateControlPacketConfig, IControlStream, Transport, TransportAudioType, TransportConnectData, TransportOptions, TransportShutdown, TransportVideoType } from "./index"
 
-const INPUT_BATCH_INTERVAL_MS = 8
+const INPUT_BATCH_INTERVAL_MS = 4
 const MAX_CONTROL_BUFFERED_BYTES = 64 * 1024
 
 type WsDelayStats = {
@@ -348,6 +348,7 @@ class WebSocketControlStream implements IControlStream {
 
     private batcher: InputBatcher = new InputBatcher()
     private batchSendTimeout: number | null = null
+    private lastBatchedSendMs: number = -Infinity
 
     constructor(ws: WebSocket, config: ControlPacketConfig) {
         this.ws = ws
@@ -369,10 +370,16 @@ class WebSocketControlStream implements IControlStream {
             return
         }
 
-        if (this.batchSendTimeout == null) {
-            // Leading-edge dispatch for immediate response, then coalesce bursts at <=125Hz.
+        const elapsed = performance.now() - this.lastBatchedSendMs
+        if (elapsed >= INPUT_BATCH_INTERVAL_MS) {
+            // Leading-edge dispatch with no idle timer when input rate is below the cap.
             this.flushBatchedInputs(false)
-            this.batchSendTimeout = globalObject().setTimeout(this.boundSendBatchedInputs, INPUT_BATCH_INTERVAL_MS)
+            return
+        }
+
+        if (this.batchSendTimeout == null) {
+            const delayMs = Math.max(1, Math.ceil(INPUT_BATCH_INTERVAL_MS - elapsed))
+            this.batchSendTimeout = globalObject().setTimeout(this.boundSendBatchedInputs, delayMs)
         }
     }
 
@@ -381,9 +388,18 @@ class WebSocketControlStream implements IControlStream {
             return
         }
         if (!force && this.ws.readyState == WebSocket.OPEN && this.ws.bufferedAmount > MAX_CONTROL_BUFFERED_BYTES) {
+            if (this.batchSendTimeout == null) {
+                this.batchSendTimeout = globalObject().setTimeout(this.boundSendBatchedInputs, INPUT_BATCH_INTERVAL_MS)
+            }
             return
         }
 
+        if (this.batchSendTimeout != null) {
+            globalObject().clearTimeout(this.batchSendTimeout)
+            this.batchSendTimeout = null
+        }
+
+        this.lastBatchedSendMs = performance.now()
         const packets = this.batcher.removeBatchedInputs()
         for (const packet of packets) {
             this.sendRaw(packet)
@@ -439,7 +455,6 @@ class WebSocketControlStream implements IControlStream {
         }
 
         this.flushBatchedInputs(false)
-        this.batchSendTimeout = globalObject().setTimeout(this.boundSendBatchedInputs, INPUT_BATCH_INTERVAL_MS)
     }
 
     close(): void {
