@@ -22,8 +22,21 @@ export const VIDEO_DECODER_CODECS_IN_BAND: Record<keyof VideoFormats, string> = 
     // av1 doesn't have in band and out of band distinction
     "av1Main8": "av01.0.04M.08",
     "av1Main10": "av01.0.04M.10",
-    "av1High8444": "av01.0.08M.08",
-    "av1High10444": "av01.0.08M.10"
+    "av1High8444": "av01.1.08M.08",
+    "av1High10444": "av01.1.08M.10"
+}
+
+async function isCodecConfigSupported(codec: string, requireHardware: boolean): Promise<boolean> {
+    try {
+        const result = await VideoDecoder.isConfigSupported(
+            requireHardware
+                ? { codec, hardwareAcceleration: "prefer-hardware" }
+                : { codec }
+        )
+        return result.supported ? true : false
+    } catch {
+        return false
+    }
 }
 
 async function detectCodecs(): Promise<VideoFormats> {
@@ -40,17 +53,17 @@ async function detectCodecs(): Promise<VideoFormats> {
 
     for (const codec2 in codecs) {
         const codec = codec2 as keyof VideoFormats
+        // Only advertise non-baseline codecs when hardware decoding is available
+        // so streams do not silently fall back to CPU software decoding.
+        const requireHardware = codec != "h264"
 
         promises.push((async () => {
-            const supportedInBand = await VideoDecoder.isConfigSupported({
-                codec: VIDEO_DECODER_CODECS_IN_BAND[codec]
-            })
+            const [supportedInBand, supportedOutOfBand] = await Promise.all([
+                isCodecConfigSupported(VIDEO_DECODER_CODECS_IN_BAND[codec], requireHardware),
+                isCodecConfigSupported(VIDEO_DECODER_CODECS_OUT_OF_BAND[codec], requireHardware),
+            ])
 
-            const supportedOutOfBand = await VideoDecoder.isConfigSupported({
-                codec: VIDEO_DECODER_CODECS_OUT_OF_BAND[codec]
-            })
-
-            codecs[codec] = supportedInBand.supported || supportedOutOfBand.supported ? true : false
+            codecs[codec] = supportedInBand || supportedOutOfBand
         })())
     }
     await Promise.all(promises)

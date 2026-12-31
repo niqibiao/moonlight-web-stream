@@ -326,7 +326,11 @@ async fn handle_ws(
             stream_request.preferred_codecs,
         ),
         // TODO: color range?
-        color_space: ColorSpace::Rec709,
+        color_space: if stream_request.hdr {
+            ColorSpace::Rec2020
+        } else {
+            ColorSpace::Rec709
+        },
         color_range: ColorRange::Limited,
         local_audio_play_mode: stream_request.local_audio_play_mode,
         audio_config: AudioConfig::STEREO,
@@ -338,6 +342,8 @@ async fn handle_ws(
 
     // apply permissions
     apply_role_restrictions(&permissions, &mut settings);
+    settings.supported_video_formats =
+        filter_video_formats_for_hdr(settings.supported_video_formats, settings.hdr);
 
     if settings.supported_video_formats.is_empty() {
         error!(
@@ -746,6 +752,14 @@ fn resolve_supported_video_formats(supported_codecs: u32, preferred_codecs: u32)
     }
 }
 
+fn filter_video_formats_for_hdr(formats: VideoFormats, hdr: bool) -> VideoFormats {
+    if hdr {
+        formats
+    } else {
+        formats & !VideoFormats::MASK_10BIT
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,6 +802,29 @@ mod tests {
         let preferred = VideoFormats::AV1_MAIN8.bits();
 
         assert!(resolve_supported_video_formats(supported, preferred).is_empty());
+    }
+
+    #[test]
+    fn filter_video_formats_for_hdr_strips_10bit_when_sdr() {
+        let formats = VideoFormats::H264
+            | VideoFormats::H265
+            | VideoFormats::H265_MAIN10
+            | VideoFormats::H265_REXT8_444
+            | VideoFormats::H265_REXT10_444
+            | VideoFormats::AV1_MAIN8
+            | VideoFormats::AV1_MAIN10
+            | VideoFormats::AV1_HIGH8_444
+            | VideoFormats::AV1_HIGH10_444;
+
+        assert_eq!(
+            filter_video_formats_for_hdr(formats, false),
+            VideoFormats::H264
+                | VideoFormats::H265
+                | VideoFormats::H265_REXT8_444
+                | VideoFormats::AV1_MAIN8
+                | VideoFormats::AV1_HIGH8_444
+        );
+        assert_eq!(filter_video_formats_for_hdr(formats, true), formats);
     }
 
     #[tokio::test]

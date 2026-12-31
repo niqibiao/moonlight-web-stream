@@ -14,8 +14,8 @@ const VIDEO_DECODER_CODECS: Record<keyof VideoFormats, string> = {
     "h265Rext10444": "hvc1.6.10.L120.90",
     "av1Main8": "av01.0.04M.08",
     "av1Main10": "av01.0.04M.10",
-    "av1High8444": "av01.0.08M.08",
-    "av1High10444": "av01.0.08M.10"
+    "av1High8444": "av01.1.08M.08",
+    "av1High10444": "av01.1.08M.10"
 }
 
 function detectCodecs(): VideoFormats {

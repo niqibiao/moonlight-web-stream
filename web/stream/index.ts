@@ -65,19 +65,24 @@ function getVideoCodecHint(settings: Settings): VideoFormats {
     let videoCodecHint = emptyVideoCodecs()
     if (settings.videoCodec == "h264") {
         videoCodecHint.h264 = true
-        videoCodecHint.h264High8444 = true
     } else if (settings.videoCodec == "h265") {
         videoCodecHint.h265 = true
-        videoCodecHint.h265Main10 = true
-        videoCodecHint.h265Rext8444 = true
-        videoCodecHint.h265Rext10444 = true
+        if (settings.hdr) {
+            videoCodecHint.h265Main10 = true
+        }
     } else if (settings.videoCodec == "av1") {
         videoCodecHint.av1Main8 = true
-        videoCodecHint.av1Main10 = true
-        videoCodecHint.av1High8444 = true
-        videoCodecHint.av1High10444 = true
+        if (settings.hdr) {
+            videoCodecHint.av1Main10 = true
+        }
     } else if (settings.videoCodec == "auto") {
-        videoCodecHint = allVideoCodecs()
+        videoCodecHint.h264 = true
+        videoCodecHint.h265 = true
+        videoCodecHint.av1Main8 = true
+        if (settings.hdr) {
+            videoCodecHint.h265Main10 = true
+            videoCodecHint.av1Main10 = true
+        }
     }
 
     if (isFirefox()) {

@@ -8,7 +8,7 @@
 /// hardware decoder would have been fine. See
 /// https://github.com/MrCreativ3001/moonlight-web-stream/issues/136
 
-import { VideoFormats } from "../../uniffi/moonlight_common_bindings"
+import type { VideoFormats } from "../../uniffi/moonlight_common_bindings"
 
 // H.264 (ITU-T H.264 Table A-1): level -> [level_idc, MaxFS in MBs, MaxMBPS in MB/s]
 const H264_LEVELS: Array<[number, number, number]> = [
@@ -117,9 +117,9 @@ export function videoDecoderCodecInBand(
         case "av1Main10":
             return `av01.0.${pad2(av1LevelIdx(width, height, fps))}M.10`
         case "av1High8444":
-            return `av01.0.${pad2(av1LevelIdx(width, height, fps))}M.08`
+            return `av01.1.${pad2(av1LevelIdx(width, height, fps))}M.08`
         case "av1High10444":
-            return `av01.0.${pad2(av1LevelIdx(width, height, fps))}M.10`
+            return `av01.1.${pad2(av1LevelIdx(width, height, fps))}M.10`
         default:
             // Unknown codec: let the caller fall back to its static table
             return null

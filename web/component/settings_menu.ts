@@ -40,6 +40,8 @@ export type Settings = {
 export type StreamCodec = "h264" | "auto" | "h265" | "av1"
 export type TransportType = "auto" | "webrtc" | "websocket"
 
+const DEFAULT_MAX_BITRATE_KBPS = 100000
+
 import DEFAULT_SETTINGS from "../default_settings"
 
 /// You should use the role default settings instead!
@@ -239,7 +241,7 @@ export class StreamSettingsComponent implements Component {
             step: "100",
             numberSlider: {
                 range_min: Math.min(this.permissions.maximum_bitrate_kbps ?? 1000, 1000),
-                range_max: this.permissions.maximum_bitrate_kbps ?? 10000,
+                range_max: this.permissions.maximum_bitrate_kbps ?? DEFAULT_MAX_BITRATE_KBPS,
             }
         })
         this.bitrate.addChangeListener(this.onSettingsChange.bind(this))
