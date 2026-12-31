@@ -7,6 +7,7 @@ import { StatValue } from "../stats"
 import { emptyVideoCodecs, } from "../video"
 import { videoDecoderCodecInBand } from "./codec_level"
 import { CodecStreamTranslator, H264StreamVideoTranslator, H265StreamVideoTranslator, VIDEO_DECODER_CODECS_OUT_OF_BAND } from "./annex_b_translator"
+import { createH264SpsPatchCache, H264SpsPatchCache, patchH264AnnexBKeyFrame } from "./h264_sps"
 import { DataVideoRenderer, FrameVideoRenderer, VideoDecodeUnit, VideoRendererSetup } from "./index"
 
 export const VIDEO_DECODER_CODECS_IN_BAND: Record<keyof VideoFormats, string> = {
@@ -91,6 +92,9 @@ export class VideoDecoderPipe implements DataVideoRenderer {
     private width = 0
     private height = 0
     private fps = 0
+    private codec: keyof VideoFormats | null = null
+    private spsPatchCache: H264SpsPatchCache = createH264SpsPatchCache()
+    private loggedSpsPatch = false
 
     private errored = false
     private config: VideoDecoderConfig | null = null
@@ -165,6 +169,7 @@ export class VideoDecoderPipe implements DataVideoRenderer {
         this.width = setup.width
         this.height = setup.height
         this.fps = setup.fps
+        this.codec = setup.codec
 
         const codec = videoDecoderCodecInBand(setup.codec, setup.width, setup.height, setup.fps)
             ?? VIDEO_DECODER_CODECS_IN_BAND[setup.codec]
@@ -302,10 +307,20 @@ export class VideoDecoderPipe implements DataVideoRenderer {
             this.needsKeyFrame = false
             this.droppedDeltaWhileWaitingKeyFrame = 0
 
+            let chunkData = unit.data
+            if (unit.type == "key" && (this.codec == "h264" || this.codec == "h264High8444")) {
+                const rewritten = patchH264AnnexBKeyFrame(unit.data, this.spsPatchCache)
+                chunkData = rewritten.data
+                if (rewritten.patched && !this.loggedSpsPatch) {
+                    this.loggedSpsPatch = true
+                    this.logger?.debug("Patched H.264 SPS VUI for zero-reorder low-latency decoding")
+                }
+            }
+
             this.recordSubmitTime(unit.timestampMicroseconds)
             const chunk = new EncodedVideoChunk({
                 type: unit.type,
-                data: unit.data,
+                data: chunkData,
                 timestamp: unit.timestampMicroseconds,
                 duration: unit.durationMicroseconds
             })

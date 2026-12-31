@@ -73,6 +73,7 @@ export class BaseCanvasVideoRenderer implements CanvasRenderer {
 
         if (!this.context) {
             const options = {
+                alpha: false,
                 colorSpace: getColorSpace(this.hdrEnabled),
                 // https://developer.mozilla.org/en-US/docs/Web/API/OffscreenCanvas/getContext#desynchronized
                 desynchronized: this.options?.drawOnSubmit
@@ -117,6 +118,9 @@ export class BaseCanvasVideoRenderer implements CanvasRenderer {
         }
     }
     setCanvasSize(width: number, height: number): void {
+        if (width > 0 && height > 0) {
+            this.videoSize = [width, height]
+        }
         if (this.canvas && !this.isTransferred && (this.canvas.width !== width || this.canvas.height !== height)) {
             this.canvas.width = width
             this.canvas.height = height
@@ -169,7 +173,12 @@ export class BaseCanvasVideoRenderer implements CanvasRenderer {
             throw "Cannot get client bounding rect of OffscreenCanvas!"
         }
 
-        return getStreamRectCorrected(this.canvas.getBoundingClientRect(), this.videoSize)
+        const boundingRect = this.canvas.getBoundingClientRect()
+        if (boundingRect.width <= 0 || boundingRect.height <= 0) {
+            return new DOMRect()
+        }
+
+        return getStreamRectCorrected(boundingRect, this.videoSize)
     }
 
     getBase(): Pipe | null {

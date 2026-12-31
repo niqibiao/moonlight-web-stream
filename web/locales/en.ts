@@ -56,7 +56,7 @@ export const en = {
         videoCodec: "Video Codec",
         autoExperimental: "Auto (Experimental)",
         av1Experimental: "AV1 (Experimental)",
-        forceVideoElementRenderer: "Force Video Element Renderer (WebRTC only)",
+        forceVideoElementRenderer: "Force Video Element Renderer",
         useCanvasRenderer: "Use Canvas Renderer",
         canvasVsync: "Canvas VSync (reduce tearing)",
         enableHdr: "Enable HDR",

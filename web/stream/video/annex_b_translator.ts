@@ -2,6 +2,7 @@ import { VideoFormats } from "../../uniffi/moonlight_common_bindings"
 import { numToHex } from "../../util"
 import { ByteBuffer } from "../buffer"
 import { Logger } from "../log"
+import { patchH264SpsLowLatency } from "./h264_sps"
 import { VideoDecodeUnit } from "./index"
 
 // Translates annex b prefixed NALU's into AvCc 
@@ -240,7 +241,7 @@ export class H264StreamVideoTranslator extends CodecStreamTranslator {
             return { include: false }
         } else if (nalType == 7) {
             // Sps
-            this.sps = new Uint8Array(slice)
+            this.sps = new Uint8Array(patchH264SpsLowLatency(slice))
 
             // Parse the sps and set the config.codec based on it
             const sps = h264ParseSps(new ByteBuffer(this.sps, false))

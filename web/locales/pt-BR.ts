@@ -58,7 +58,7 @@ export const ptBR: Translations = {
         videoCodec: "Codec de Vídeo",
         autoExperimental: "Automático (Experimental)",
         av1Experimental: "AV1 (Experimental)",
-        forceVideoElementRenderer: "Forçar Renderizador de Elemento de Vídeo (somente WebRTC)",
+        forceVideoElementRenderer: "Forçar Renderizador de Elemento de Vídeo",
         useCanvasRenderer: "Usar Renderizador Canvas",
         canvasVsync: "VSync do Canvas (reduz tearing)",
         enableHdr: "Ativar HDR",

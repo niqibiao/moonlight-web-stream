@@ -58,7 +58,7 @@ export const koKR: Translations = {
         videoCodec: "비디오 코덱",
         autoExperimental: "자동 (실험적)",
         av1Experimental: "AV1 (실험적)",
-        forceVideoElementRenderer: "비디오 요소 렌더러 강제 사용 (WebRTC 전용)",
+        forceVideoElementRenderer: "비디오 요소 렌더러 강제 사용",
         useCanvasRenderer: "Canvas 렌더러 사용",
         canvasVsync: "Canvas 수직 동기화 (티어링 감소)",
         enableHdr: "HDR 활성화",

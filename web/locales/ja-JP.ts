@@ -58,7 +58,7 @@ export const jaJP: Translations = {
         videoCodec: "ビデオコーデック",
         autoExperimental: "自動（試験的）",
         av1Experimental: "AV1（試験的）",
-        forceVideoElementRenderer: "Video要素レンダラーを強制（WebRTCのみ）",
+        forceVideoElementRenderer: "Video要素レンダラーを強制",
         useCanvasRenderer: "Canvasレンダラーを使用",
         canvasVsync: "Canvas VSync（ティアリングを軽減）",
         enableHdr: "HDRを有効にする",

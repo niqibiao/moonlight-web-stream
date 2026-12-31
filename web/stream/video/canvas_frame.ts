@@ -3,6 +3,7 @@ import { globalObject } from "../../util"
 import { Logger } from "../log"
 import { Pipe, PipeInfo } from "../pipeline/index"
 import { addPipePassthrough } from "../pipeline/pipes"
+import { StatValue } from "../stats"
 import { allVideoCodecs } from "../video"
 import { CanvasVideoRendererOptions } from "./canvas"
 import { CanvasRenderer, FrameVideoRenderer, VideoRendererSetup, RgbaFrameVideoRenderer, RgbaVideoFrame, Yuv420FrameVideoRenderer, Yuv420VideoFrame } from "./index"
@@ -93,6 +94,8 @@ export class CanvasFrameDrawPipe extends BaseCanvasFrameDrawPipe implements Fram
     static readonly type = "videoframe"
 
     private currentFrame: VideoFrame | null = null
+    private framesDropped = 0
+    private drawTimeEwmaMs: number | null = null
 
     constructor(base: CanvasRenderer, _logger?: unknown, options?: unknown) {
         super(`canvas_frame -> ${base.implementationName}`, base, _logger, options)
@@ -101,7 +104,10 @@ export class CanvasFrameDrawPipe extends BaseCanvasFrameDrawPipe implements Fram
     }
 
     submitFrame(frame: VideoFrame): void {
-        this.currentFrame?.close()
+        if (this.currentFrame) {
+            this.currentFrame.close()
+            this.framesDropped += 1
+        }
 
         this.currentFrame = frame
         this.onFrameSubmitted()
@@ -115,6 +121,7 @@ export class CanvasFrameDrawPipe extends BaseCanvasFrameDrawPipe implements Fram
             return
         }
 
+        const drawStart = performance.now()
         const w = frame.displayWidth
         const h = frame.displayHeight
         this.base.setCanvasSize(w, h)
@@ -122,6 +129,24 @@ export class CanvasFrameDrawPipe extends BaseCanvasFrameDrawPipe implements Fram
         context.drawImage(frame, 0, 0, w, h)
 
         this.base.commitFrame()
+
+        const drawMs = performance.now() - drawStart
+        this.drawTimeEwmaMs = this.drawTimeEwmaMs == null
+            ? drawMs
+            : this.drawTimeEwmaMs * 0.8 + drawMs * 0.2
+
+        frame.close()
+        this.currentFrame = null
+    }
+
+    async reportStats(statsObject: Record<string, StatValue>): Promise<void> {
+        statsObject.rendererFramesDropped = this.framesDropped
+        if (this.drawTimeEwmaMs != null) {
+            statsObject.canvasDrawTimeMs = this.drawTimeEwmaMs
+        }
+        if ("reportStats" in this.base && typeof this.base.reportStats == "function") {
+            await this.base.reportStats(statsObject)
+        }
     }
 
     cleanup() {

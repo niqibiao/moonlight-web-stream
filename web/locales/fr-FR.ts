@@ -58,7 +58,7 @@ export const frFr: Translations = {
         videoCodec: "Codec vidéo",
         autoExperimental: "Auto (expérimental)",
         av1Experimental: "AV1 (expérimental)",
-        forceVideoElementRenderer: "Forcer le rendu Video Element (uniquement WebRTC)",
+        forceVideoElementRenderer: "Forcer le rendu Video Element",
         useCanvasRenderer: "Utiliser le rendu Canvas",
         canvasVsync: "VSync Canvas (réduit le déchirement)",
         enableHdr: "Activer HDR",

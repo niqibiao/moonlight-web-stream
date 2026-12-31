@@ -58,7 +58,7 @@ export const zhCN: Translations = {
         videoCodec: "视频编码",
         autoExperimental: "自动（实验性）",
         av1Experimental: "AV1（实验性）",
-        forceVideoElementRenderer: "强制使用 Video Element 渲染器（仅 WebRTC）",
+        forceVideoElementRenderer: "强制使用 Video Element 渲染器",
         useCanvasRenderer: "使用 Canvas 渲染器",
         canvasVsync: "Canvas 垂直同步（减少撕裂）",
         enableHdr: "启用 HDR",

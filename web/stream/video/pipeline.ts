@@ -46,12 +46,12 @@ const PIPELINES: Array<Pipeline> = [
     { pipes: [WorkerVideoTrackSendPipe, WorkerVideoMediaStreamProcessorPipe, WorkerVideoFrameReceivePipe], output: MainCanvasRenderer },
     // -- data
     // - VideoDecoder
+    // Convert data -> video frame -> canvas, Default (low latency direct draw, bypasses <video> buffering)
+    { pipes: [DepacketizeVideoPipe, VideoDecoderPipe, CanvasFrameDrawPipe], output: MainCanvasRenderer },
     // Convert data -> video frame (in worker) -> track (in worker, VideoTrackGenerator) -> video element, Safari
     { pipes: [DepacketizeVideoPipe, WorkerVideoDataSendPipe, WorkerDataToVideoTrackPipe, WorkerVideoTrackReceivePipe], output: VideoElementRenderer },
     // Convert data -> video frame -> track (MediaStreamTrackGenerator) -> video element, Chromium
     { pipes: [DepacketizeVideoPipe, VideoDecoderPipe, VideoMediaStreamTrackGeneratorPipe], output: VideoElementRenderer },
-    // Convert data -> video frame -> canvas, Default (Secure Context), Firefox
-    { pipes: [DepacketizeVideoPipe, VideoDecoderPipe, CanvasFrameDrawPipe], output: MainCanvasRenderer },
     // - OpenH264 Decoder
     // Convert data -> decode -> draw using webgl (in worker) -> canvas
     { pipes: [DepacketizeVideoPipe, WorkerVideoDataSendPipe, WorkerDataToCanvasGlRenderOpenH264Pipe], output: OffscreenCanvasRenderer },
@@ -65,6 +65,9 @@ const PIPELINES: Array<Pipeline> = [
 ]
 
 const FORCE_CANVAS_PIPELINES: Array<Pipeline> = PIPELINES.filter(pipeline => pipeline?.output && pipeName(pipeline.output).includes("Canvas"))
+const FORCE_VIDEO_ELEMENT_DATA_PIPELINES: Array<Pipeline> = PIPELINES.filter(
+    pipeline => pipelineInputType(pipeline) == "data" && (pipeline.output == VideoElementRenderer || pipeline.output == UrlVideoElementRenderer)
+)
 
 async function queryVideoPipelineInfo(pipeline: Pipeline, logger?: Logger): Promise<PipeInfo> {
     let supportedCodecs = allVideoCodecs()
@@ -135,7 +138,16 @@ async function allSelectedVideoPipelines(settings: VideoPipelineOptions, logger?
             settings.supportedVideoCodecs.h264 = true
         }
 
-        return [{ pipes: [], output: VideoElementRenderer }]
+        const forced: Array<Pipeline> = [{ pipes: [], output: VideoElementRenderer }]
+        for (const pipeline of FORCE_VIDEO_ELEMENT_DATA_PIPELINES) {
+            const pipelineInfo = await queryVideoPipelineInfo(pipeline)
+            const supportedCodecs = andVideoCodecs(pipelineInfo.supportedVideoCodecs ?? allVideoCodecs(), settings.supportedVideoCodecs)
+            if (!pipelineInfo.environmentSupported || !hasAnyCodec(supportedCodecs)) {
+                continue
+            }
+            forced.push(pipeline)
+        }
+        return forced
     }
 
     if (settings.canvasRenderer) {

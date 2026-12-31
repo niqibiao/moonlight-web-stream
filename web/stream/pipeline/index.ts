@@ -40,7 +40,7 @@ export interface PipeInfoStatic {
 export interface PipeStatic extends PipeInfoStatic, InputPipeStatic {
     readonly type: string
 
-    new(base: any, logger?: Logger): Pipe
+    new(base: any, logger?: Logger, options?: unknown): Pipe
 }
 
 export interface InputPipeStatic extends PipeInfoStatic {
@@ -168,7 +168,7 @@ export function buildPipelineNoCheck(pipeline: Pipeline, logger?: Logger, render
         }
 
         previousPipeStatic = currentPipe
-        pipe = new currentPipe(pipe, logger)
+        pipe = new currentPipe(pipe, logger, rendererOptions)
     }
 
     return pipe
