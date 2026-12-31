@@ -1,8 +1,8 @@
 # Docs: https://jhugman.github.io/uniffi-bindgen-react-native/reference/config-yaml.html
 
 rust:
-  repo: https://github.com/MrCreativ3001/moonlight-common-rust.git
-  branch: a61d76c01a406cfc68dfa88cdeb2e653600089cd
+  repo: https://github.com/niqibiao/moonlight-common-rust.git
+  branch: 1d641350fa086e32b48cf427080b6a7ead1f7627
   manifestPath: bindings/Cargo.toml
 
 web:
